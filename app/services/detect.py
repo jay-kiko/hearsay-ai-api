@@ -44,7 +44,9 @@ _INPUT_SCHEMA = {
                 "(every ship, model, collection or app people would name), e.g. 'Galaxy', 'Galaxy S24', "
                 "'Galaxy A55' for Samsung phones, or 'Disney Wish', 'Disney Treasure', 'Disney Dream' "
                 "for Disney Cruise Line. List the brand's products everywhere it sells, not only in "
-                "the user's market. Answers and "
+                "the user's market, and the former names of any it renamed: answers still use "
+                "the old name for years (S.E.A. Aquarium, now Singapore Oceanarium, was counted "
+                "as a rival of Resorts World Sentosa). Answers and "
                 "articles name a product far more often than the parent brand, so missing ones "
                 "go uncounted. Leave out names that also mean something else; those go in "
                 "brandContextNames."
@@ -175,14 +177,16 @@ _EXTRACT_SYSTEM = (
 
 
 def _with_plain_variants(names: list[str]) -> list[str]:
-    """Each name plus its form without punctuation: "Love, Bonito" is often
-    written "Love Bonito", and the matcher requires the punctuation as given."""
+    """Each name plus its forms without punctuation: "Love, Bonito" is often
+    written "Love Bonito", and "S.E.A. Aquarium" "SEA Aquarium", and the
+    matcher requires the punctuation as given."""
     out: list[str] = []
     for name in names:
         out.append(name)
-        plain = " ".join(re.sub(r"[^\w\s&+'-]", " ", name).split())
-        if plain and plain != name:
-            out.append(plain)
+        initials = re.sub(r"\b(?:\w\.){2,}", lambda m: m.group(0).replace(".", ""), name)
+        for variant in (initials, " ".join(re.sub(r"[^\w\s&+'-]", " ", name).split())):
+            if variant and variant not in out:
+                out.append(variant)
     return out
 
 

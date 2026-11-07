@@ -65,6 +65,17 @@ def test_detect_returns_context_names_and_clean_category_terms():
     assert _category_terms(["Cruise", "ship", "cruise", "go", "two words", "sail"]) == ["cruise", "ship", "sail"]
 
 
+def test_brand_names_match_without_the_dots_in_initials():
+    """Live: answers wrote "SEA Aquarium" and "S.E.A. Aquarium" for Resorts
+    World Sentosa's aquarium; only the dotted form was a brand name."""
+    from app.services.detect import _fit_names
+    from app.services.scoring import count_brand_mentions
+
+    names = _fit_names(["S.E.A. Aquarium"], keep="Resorts World Sentosa")
+    for answer in ["Go with S.E.A. Aquarium.", "The SEA Aquarium at night.", "SEA Aquarium/Ocean Odyssey"]:
+        assert count_brand_mentions(answer, "Resorts World Sentosa", names) == 1
+
+
 def test_prompt_screen_treats_context_names_as_a_leak():
     from app.models import PromptsRequest
     from app.routes.prompts import _screen_names
