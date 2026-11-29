@@ -422,6 +422,26 @@ class DetailRow(CamelModel):
     value: str
 
 
+class ReceiptLine(CamelModel):
+    label: str
+    count: int
+    points: int  # worth of one counted item
+    subtotal: int  # count x points
+
+
+class Receipt(CamelModel):
+    """A weighted average as a receipt: sum(count x points) / divisor = result.
+    Built from the same numbers as the score (aggregation.build_score_breakdown),
+    so the client renders it without parsing the text working. `unit` is the
+    singular noun for what is counted ("answer")."""
+
+    unit: str
+    lines: list[ReceiptLine]
+    total: int
+    divisor: int
+    result: int
+
+
 class ScoreDetail(CamelModel):
     """How one score was worked out, from the same numbers that produced it
     (aggregation.build_score_breakdown), so the explanation can't drift from
@@ -431,6 +451,9 @@ class ScoreDetail(CamelModel):
     calculation: list[str] = Field(default_factory=list)
     rows_title: str = ""
     rows: list[DetailRow] = Field(default_factory=list)
+    # Only for scores that are a weighted average of counts; clients fall back
+    # to calculation/rows without it.
+    receipt: Receipt | None = None
 
 
 class ScoreComponent(CamelModel):
@@ -587,6 +610,10 @@ class AnalysisComplete(CamelModel):
     opportunities: list[Opportunity]
     radar: list[RadarCategory]
     headline: HeadlineBreakdown | None = None
+    # Set when diagnosis/opportunities/radar are empty because the insights step
+    # failed or ran out of time, so the client can say so instead of showing
+    # empty tabs.
+    insights_note: str | None = None
 
 
 class JobStatus(str, Enum):

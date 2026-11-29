@@ -514,6 +514,28 @@ def test_every_score_carries_working_that_ends_in_that_score():
     assert "Hoka" in by["Share of Voice"].details.calculation[0]
 
 
+def test_sentiment_receipt_matches_the_score_and_the_text_working():
+    answers = ([_answer(["Nike"], 1, Sentiment.positive)] * 3 + [_answer(["Nike"], 1, Sentiment.neutral)]
+               + [_answer(["Nike"], 1, Sentiment.negative)] + [_answer(["Hoka"])])
+    results = _results([_prompt(*answers)])
+    products = aggregation.build_products(results, "Nike", [Competitor(name="Hoka", match_names=["Hoka"])])
+    breakdown = aggregation.build_score_breakdown(results, products, "Nike", Sources(citations=[], publishers=[], communities=[]))
+    sentiment = next(c for c in breakdown if c.name == "Sentiment")
+    r = sentiment.details.receipt
+    assert [(l.label, l.count, l.points, l.subtotal) for l in r.lines] == [
+        ("Positive", 3, 100, 300), ("Neutral", 1, 50, 50), ("Negative", 1, 0, 0)]
+    assert (r.total, r.divisor, r.unit) == (350, 5, "answer")
+    assert r.result == sentiment.score == 70
+    assert sentiment.details.calculation[0].endswith(f"= {r.result}")
+
+
+def test_sentiment_receipt_is_absent_when_no_answer_names_the_brand():
+    results = _results([_prompt(*[_answer(["Hoka"])] * 2)])
+    products = aggregation.build_products(results, "Nike", [Competitor(name="Hoka", match_names=["Hoka"])])
+    breakdown = aggregation.build_score_breakdown(results, products, "Nike", Sources(citations=[], publishers=[], communities=[]))
+    assert next(c for c in breakdown if c.name == "Sentiment").details.receipt is None
+
+
 def test_the_headline_table_adds_up_to_the_headline():
     answers = [_answer(["Nike", "Hoka"], 1)] * 2 + [_answer(["Hoka"])] * 4
     results = _results([_prompt(*answers)])

@@ -17,7 +17,7 @@ from app.routes.personas import router as personas_router
 from app.routes.prompts import router as prompts_router
 from app.services.anthropic_client import close_clients
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 
 async def _refund_lost_jobs_loop(interval_seconds: int = 300) -> None:

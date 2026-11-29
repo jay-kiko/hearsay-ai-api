@@ -14,8 +14,10 @@ calls in flight across all jobs, since each job alone fans out to dozens.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
+import time
 import weakref
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,6 +37,22 @@ from anthropic import (
 from app.config import get_settings
 
 logger = logging.getLogger("hearsay.anthropic")
+
+# Set by the runner so every model call in a job's log lines names its job.
+job_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("job_id", default="-")
+
+
+def _log_call(label: str, model: str, started: float, response: Any = None) -> None:
+    """One line per model call: how long it took and what it cost in tokens,
+    with the stop reason, so a slow or cut-off call can be explained from the
+    log afterwards."""
+    usage = getattr(response, "usage", None)
+    logger.info(
+        "call %s job=%s model=%s %.1fs in=%s out=%s stop=%s",
+        label, job_id_var.get(), model, time.monotonic() - started,
+        getattr(usage, "input_tokens", "?"), getattr(usage, "output_tokens", "?"),
+        getattr(response, "stop_reason", "?"),
+    )
 
 WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 6}
 
@@ -103,6 +121,7 @@ async def _with_retry(fn, *, retries: int, label: str, retry_timeouts: bool = Tr
     attempt = 0
     rate_limit_attempt = 0
     while True:
+        started = time.monotonic()
         try:
             async with _in_flight():
                 return await fn()
@@ -110,12 +129,15 @@ async def _with_retry(fn, *, retries: int, label: str, retry_timeouts: bool = Tr
             raise
         except APITimeoutError:
             if not retry_timeouts:
+                logger.warning("%s job=%s timed out after %.1fs", label, job_id_var.get(), time.monotonic() - started)
                 raise
             attempt += 1
             if attempt > retries:
-                logger.warning("%s timed out after %d attempt(s)", label, attempt)
+                logger.warning("%s job=%s timed out after %d attempt(s), last %.1fs",
+                               label, job_id_var.get(), attempt, time.monotonic() - started)
                 raise
-            logger.info("%s timed out (attempt %d), retrying", label, attempt)
+            logger.info("%s job=%s timed out after %.1fs (attempt %d), retrying",
+                        label, job_id_var.get(), time.monotonic() - started, attempt)
             await asyncio.sleep(1.0 * attempt)
         except RateLimitError as exc:
             rate_limit_attempt += 1
@@ -150,12 +172,14 @@ async def call_text(*, api_key: str, model: str, system: str, user: str, max_tok
     client = _client(api_key)
 
     async def _do() -> str:
+        started = time.monotonic()
         response = await client.messages.create(
             model=model,
             max_tokens=max_tokens,
             system=_cacheable_system(system),
             messages=[{"role": "user", "content": user}],
         )
+        _log_call("call_text", model, started, response)
         if getattr(response, "stop_reason", None) == "max_tokens":
             logger.warning("call_text stopped at the %d-token ceiling; treating it as a failed call", max_tokens)
             raise ValueError(f"answer stopped at max_tokens={max_tokens}")
@@ -293,6 +317,7 @@ async def call_structured(
             return await stream.get_final_message()
 
     async def _do() -> dict[str, Any]:
+        started = time.monotonic()
         forced = model not in _NO_FORCED_TOOL_CHOICE
         try:
             response = await _request(forced)
@@ -302,6 +327,7 @@ async def call_structured(
             logger.info("%s rejects forced tool_choice, falling back to auto", model)
             _NO_FORCED_TOOL_CHOICE.add(model)
             response = await _request(False)
+        _log_call(f"call_structured:{tool_name}", model, started, response)
         if getattr(response, "stop_reason", None) == "max_tokens":
             # Far past any real reply (the largest measured, 100 prompts with
             # thinking, used ~9k): the model ran away, so this attempt failed
@@ -347,6 +373,7 @@ async def call_web_search(
         messages: list[dict[str, Any]] = [{"role": "user", "content": user}]
         blocks: list = []
         for _ in range(_MAX_PAUSE_RESUMES + 1):
+            started = time.monotonic()
             response = await client.messages.create(
                 model=model,
                 max_tokens=max_tokens,
@@ -354,6 +381,7 @@ async def call_web_search(
                 messages=messages,
                 tools=[tool],
             )
+            _log_call("call_web_search", model, started, response)
             blocks.extend(response.content)
             if response.stop_reason != "pause_turn":
                 break
@@ -423,6 +451,7 @@ async def call_web_fetch(*, api_key: str, model: str, url: str, max_content_toke
     tool = {**WEB_FETCH_TOOL, "max_content_tokens": max_content_tokens}
 
     async def _do() -> FetchedPage | None:
+        started = time.monotonic()
         response = await client.messages.create(
             model=model,
             max_tokens=300,
@@ -431,6 +460,7 @@ async def call_web_fetch(*, api_key: str, model: str, url: str, max_content_toke
             tools=[tool],
             extra_headers={"anthropic-beta": _WEB_FETCH_BETA},
         )
+        _log_call("call_web_fetch", model, started, response)
         return _parse_fetch(response)
 
     # One attempt plus one retry, none after a timeout: a page that timed out

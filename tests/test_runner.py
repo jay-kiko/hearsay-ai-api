@@ -135,6 +135,62 @@ async def test_grounding_past_its_deadline_completes_without_sources(monkeypatch
 
 
 
+def _ok_persona_result():
+    return PersonaResult(prompt="q", mentioned=False, sentiment=Sentiment.neutral, vis=0, rank=None, quote="",
+                         parts=[], exchanges=[], opportunity="Critical Gap")
+
+
+async def _no_grounding(**_):
+    return Sources(citations=[], publishers=[], communities=[]), []
+
+
+async def test_insights_past_their_deadline_complete_without_them_and_say_so(monkeypatch, store):
+    async def ok_persona(**_):
+        return _ok_persona_result()
+
+    async def stuck_insights(**_):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(runner, "run_persona", ok_persona)
+    monkeypatch.setattr(runner, "run_grounding", _no_grounding)
+    monkeypatch.setattr(runner, "generate_insights", stuck_insights)
+    monkeypatch.setattr(runner.get_settings(), "insights_deadline_seconds", 0.05)
+    jobs = JobStore(ttl_seconds=60)
+    job = jobs.create_job(["p1"])
+    await asyncio.wait_for(runner.run_job(job.job_id, _request(), jobs, "k"), timeout=5)
+    done = jobs.get(job.job_id)
+    assert done.status.value == "complete"
+    assert "took too long" in done.result.insights_note
+    assert done.result.opportunities == [] and done.result.radar == []
+    # The persona results were delivered, so the use is spent, not refunded.
+    assert store.finished == [job.job_id] and not store.refunded
+
+
+async def test_empty_insights_are_flagged_and_real_ones_are_not(monkeypatch, store):
+    from app.models import CompetitorDiagnosis, RadarCategory
+
+    async def ok_persona(**_):
+        return _ok_persona_result()
+
+    async def empty(**_):
+        return CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], []
+
+    async def real(**_):
+        return CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], [RadarCategory(name="Fees", score=50)]
+
+    monkeypatch.setattr(runner, "run_persona", ok_persona)
+    monkeypatch.setattr(runner, "run_grounding", _no_grounding)
+    notes = {}
+    for name, insights in (("empty", empty), ("real", real)):
+        monkeypatch.setattr(runner, "generate_insights", insights)
+        jobs = JobStore(ttl_seconds=60)
+        job = jobs.create_job(["p1"])
+        await runner.run_job(job.job_id, _request(), jobs, "k")
+        notes[name] = jobs.get(job.job_id).result.insights_note
+    assert "couldn't be generated" in notes["empty"]
+    assert notes["real"] is None
+
+
 async def test_the_answer_calls_never_see_the_brand_in_the_buyer_context(monkeypatch, store):
     seen = []
 

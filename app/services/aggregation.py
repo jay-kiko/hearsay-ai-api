@@ -23,6 +23,8 @@ from app.models import (
     PersonaResult,
     Product,
     ScoreComponent,
+    Receipt,
+    ReceiptLine,
     ScoreDetail,
     Sentiment,
     SourceIntel,
@@ -286,6 +288,7 @@ def build_score_breakdown(
                 rows_title="Answers naming you",
                 rows=[DetailRow(label="Positive", value=_answers(pos)), DetailRow(label="Neutral", value=_answers(neu)),
                       DetailRow(label="Negative", value=_answers(neg))],
+                receipt=_sentiment_receipt(pos, neu, neg, sentiment_score) if mentioned_prompts else None,
             ),
         ),
         ScoreComponent(
@@ -314,6 +317,16 @@ def score_round(value: float) -> int:
     """Half up, as a client checking the working would round: Python's round()
     sends halves to the even number, so (100 + 3 x 50) / 4 = 62.5 read 62."""
     return int(math.floor(value + 0.5))
+
+
+def _sentiment_receipt(pos: int, neu: int, neg: int, result: int) -> Receipt:
+    lines = [
+        ReceiptLine(label=label, count=n, points=SENTIMENT_POINTS[s], subtotal=n * SENTIMENT_POINTS[s])
+        for label, s, n in (("Positive", Sentiment.positive, pos), ("Neutral", Sentiment.neutral, neu),
+                            ("Negative", Sentiment.negative, neg))
+    ]
+    return Receipt(unit="answer", lines=lines, total=sum(l.subtotal for l in lines),
+                   divisor=pos + neu + neg, result=result)
 
 
 def _possessive(name: str) -> str:

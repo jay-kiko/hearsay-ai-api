@@ -9,14 +9,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from app.code_store import get_code_store
 from app.config import get_settings
 from app.errors import user_facing_error
 from app.job_store import JobStore
-from app.models import AnalysisComplete, AnalysisRequest, Competitor, PersonaEvent, PersonaIn, PersonaResult
+from app.models import (
+    AnalysisComplete,
+    AnalysisRequest,
+    Competitor,
+    CompetitorDiagnosis,
+    PersonaEvent,
+    PersonaIn,
+    PersonaResult,
+)
 from app.services import aggregation
 from app.services.grounding import empty_sources, run_grounding
+from app.services.anthropic_client import job_id_var
 from app.services.insights_gen import generate_insights
 from app.services.pipeline import run_persona
 from app.services.scoring import BrandContext, without_names
@@ -81,6 +91,9 @@ async def _stop(task: asyncio.Task) -> None:
 
 async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, anthropic_api_key: str) -> None:
     settings = get_settings()
+    # Child tasks (personas, grounding) copy this, so their model-call log lines carry the job.
+    job_id_var.set(job_id)
+    started = time.monotonic()
     semaphore = asyncio.Semaphore(settings.persona_concurrency)
     # Falls back to the bare brand name for callers that don't send aliases yet.
     brand_match_names = request.brand_match_names or [request.brand]
@@ -142,6 +155,9 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
             await _stop(grounding)
             raise
         results = {pid: result for pid, result in pairs if result is not None}
+        personas_done = time.monotonic()
+        logger.info("job %s: personas finished in %.1fs (%d of %d delivered)",
+                    job_id, personas_done - started, len(results), len(tasks))
 
         if not results:
             await _stop(grounding)  # nothing to attach sources to; stop spending on it
@@ -160,6 +176,9 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
             logger.exception("job %s: grounding failed, completing without sources", job_id)
             sources, sitelist = empty_sources("Sources couldn't be researched this run, so none are shown.")
 
+        grounding_done = time.monotonic()
+        logger.info("job %s: sources finished %.1fs after the personas", job_id, grounding_done - personas_done)
+
         products = aggregation.build_products(results, request.brand, request.competitors)
         score_breakdown = aggregation.build_score_breakdown(
             results, products, request.brand, sources, personas=request.personas
@@ -172,19 +191,38 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
         overview.failed_count = len(tasks) - len(results)
         overview.top_competitor = aggregation.top_competitor(products, request.brand)
 
-        competitor_diagnosis, opportunities, radar = await generate_insights(
-            api_key=anthropic_api_key,
-            brand=request.brand,
-            industry=request.industry,
-            buyer_context=request.buyer_context,
-            brand_summary=request.brand_summary,
-            market=request.market,
-            competitors=request.competitors,
-            personas=request.personas,
-            results=results,
-            products=products,
-            sources=sources,
-        )
+        insights_started = time.monotonic()
+        insights_note = None
+        try:
+            competitor_diagnosis, opportunities, radar = await asyncio.wait_for(
+                generate_insights(
+                    api_key=anthropic_api_key,
+                    brand=request.brand,
+                    industry=request.industry,
+                    buyer_context=request.buyer_context,
+                    brand_summary=request.brand_summary,
+                    market=request.market,
+                    competitors=request.competitors,
+                    personas=request.personas,
+                    results=results,
+                    products=products,
+                    sources=sources,
+                ),
+                timeout=settings.insights_deadline_seconds,
+            )
+        except TimeoutError:
+            logger.error("job %s: insights passed its %.0fs deadline, completing without them",
+                         job_id, settings.insights_deadline_seconds)
+            competitor_diagnosis, opportunities, radar = CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], []
+            insights_note = "The recommendations took too long this run, so they're left out. Your scores and answers are complete."
+        if insights_note is None and not (
+            opportunities or radar or competitor_diagnosis.rival_wins or competitor_diagnosis.brand_wins
+            or competitor_diagnosis.gaps
+        ):
+            insights_note = "The recommendations couldn't be generated this run. Your scores and answers are complete."
+        logger.info("job %s: insights %s in %.1fs; job total %.1fs", job_id,
+                    "left out" if insights_note else "finished", time.monotonic() - insights_started,
+                    time.monotonic() - started)
 
         complete = AnalysisComplete(
             overview=overview,
@@ -196,6 +234,7 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
             opportunities=opportunities,
             radar=radar,
             headline=headline,
+            insights_note=insights_note,
         )
         job_store.complete(job_id, complete)
         try:
