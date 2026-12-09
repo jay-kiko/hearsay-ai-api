@@ -271,7 +271,7 @@ class _PromptAnalysis:
 
     def sample(self) -> AnswerSample:
         return AnswerSample(mentioned=self.mentioned, sentiment=self.sentiment, rank=self.rank, vis=self.vis,
-                            names=self.names)
+                            names=self.names, parts=self.parts)
 
 
 async def _analyze_one_prompt(

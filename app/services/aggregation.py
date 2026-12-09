@@ -39,18 +39,19 @@ def _all_exchanges(results: dict[str, PersonaResult]) -> list[PersonaExchange]:
     return [ex for r in results.values() for ex in r.exchanges]
 
 
+def exchange_answers(ex: PersonaExchange) -> list[AnswerSample]:
+    """Every answer to one prompt. An exchange from before prompts were asked
+    several times stands for its one answer."""
+    return ex.samples or [AnswerSample(
+        mentioned=ex.mentioned, sentiment=ex.sentiment, rank=ex.rank, vis=ex.vis,
+        names=list(dict.fromkeys(p.name for p in ex.parts if p.name)), parts=ex.parts,
+    )]
+
+
 def all_answers(results: dict[str, PersonaResult]) -> list[AnswerSample]:
     """Every answer to every prompt: what every mention-based number counts
-    (invariant 8), so they agree with each other. An exchange from before
-    prompts were asked several times stands for its one answer."""
-    return [
-        sample
-        for ex in _all_exchanges(results)
-        for sample in (ex.samples or [AnswerSample(
-            mentioned=ex.mentioned, sentiment=ex.sentiment, rank=ex.rank, vis=ex.vis,
-            names=list(dict.fromkeys(p.name for p in ex.parts if p.name)),
-        )])
-    ]
+    (invariant 8), so they agree with each other."""
+    return [sample for ex in _all_exchanges(results) for sample in exchange_answers(ex)]
 
 
 def mention_counts(results: dict[str, PersonaResult]) -> tuple[int, int]:

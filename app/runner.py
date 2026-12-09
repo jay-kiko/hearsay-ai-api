@@ -25,6 +25,7 @@ from app.models import (
     PersonaResult,
 )
 from app.services import aggregation
+from app.services.actions import build_actions
 from app.services.grounding import empty_sources, run_grounding
 from app.services.anthropic_client import job_id_var
 from app.services.insights_gen import generate_insights
@@ -191,6 +192,17 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
         overview.failed_count = len(tasks) - len(results)
         overview.top_competitor = aggregation.top_competitor(products, request.brand)
 
+        # Deterministic, but enrichment all the same: a bug in it must not
+        # throw away a delivered job (invariant 6).
+        try:
+            actions = build_actions(
+                results=results, personas=request.personas, brand=request.brand, competitors=request.competitors,
+                sources=sources, sitelist=sitelist, market=request.market,
+            )
+        except Exception:
+            logger.exception("job %s: actions failed, completing without them", job_id)
+            actions = None
+
         insights_started = time.monotonic()
         insights_note = None
         try:
@@ -234,6 +246,7 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
             opportunities=opportunities,
             radar=radar,
             headline=headline,
+            actions=actions,
             insights_note=insights_note,
         )
         job_store.complete(job_id, complete)

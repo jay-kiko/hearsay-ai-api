@@ -6,7 +6,14 @@ from fastapi.responses import StreamingResponse
 from app.code_store import get_code_store
 from app.config import get_settings
 from app.job_store import get_job_store, new_job_id
-from app.models import AnalysisRequest, AnalysisStartResponse, JobSnapshot
+from app.models import (
+    AnalysisRequest,
+    AnalysisStartResponse,
+    AnswerOut,
+    JobSnapshot,
+    PersonaAnswers,
+    PromptAnswers,
+)
 from app.routes._access import require_usable_code
 from app.runner import run_job
 
@@ -61,6 +68,29 @@ async def stream_analysis(job_id: str, request: Request) -> StreamingResponse:
         event_generator(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+@router.get("/api/analysis/{job_id}/answers", response_model=PersonaAnswers)
+async def get_answers(job_id: str, persona: str) -> PersonaAnswers:
+    """Every answer to one persona's prompts. The result carries only the shown
+    answer per prompt; the rest are loaded when a client opens them."""
+    job = get_job_store().get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    event = job.personas.get(persona)
+    if event is None or event.result is None:
+        raise HTTPException(status_code=404, detail="No answers for this persona")
+    return PersonaAnswers(
+        persona_id=persona,
+        prompts=[
+            PromptAnswers(
+                prompt=ex.prompt,
+                answers=[AnswerOut(mentioned=a.mentioned, sentiment=a.sentiment, rank=a.rank, names=a.names,
+                                   parts=a.parts) for a in ex.samples],
+            )
+            for ex in event.result.exchanges
+        ],
     )
 
 

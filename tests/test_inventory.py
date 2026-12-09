@@ -125,8 +125,13 @@ async def test_sitelist_marks_inventory_sources_buyable_only_in_singapore(monkey
     monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
     pubs = [Publisher(name="asiaone.com", type="News", mentions=2), Publisher(name="other.example", type="Blog", mentions=1)]
     reach = {"asiaone.com": 3, "other.example": 1}
-    sg = grounding._build_sitelist(pubs, reach, 4, use_inventory=True)
+    sg = grounding._build_sitelist(pubs, reach, 4, use_inventory=True, persona_ids={"asiaone.com": ["p1", "p3"]})
     assert sg[0].buyable and sg[0].cpm == "0.42 - 2.20" and sg[0].inventory == ["Banner", "Video"]
+    # The same figures as numbers, for the media plan and its export.
+    assert (sg[0].cpm_min, sg[0].cpm_max, sg[0].bid_requests) == (0.42, 2.2, 30500000)
+    assert sg[0].formats == ["Banner", "Video"]
+    assert (sg[0].questions, sg[0].persona_ids) == (3, ["p1", "p3"])
+    assert (sg[1].cpm_min, sg[1].bid_requests, sg[1].persona_ids) == (None, None, [])
     assert "30,500,000" in sg[0].availability
     assert [e.score for e in sg] == [75, 25]  # share of buyer questions that surfaced it
     assert not sg[1].buyable and sg[1].cpm == "—"

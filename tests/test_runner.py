@@ -107,6 +107,35 @@ async def test_a_grounding_error_still_delivers_the_persona_results(monkeypatch,
     assert done.status.value == "complete"
     assert done.result.sources.coverage_note.startswith("Sources couldn't be researched")
     assert store.finished == [job.job_id] and not store.refunded
+    # Actions still comes from the persona results alone.
+    assert done.result.actions is not None and done.result.actions.score == done.result.overview.visibility_score
+
+
+async def test_an_actions_error_still_delivers_the_job(monkeypatch, store):
+    async def ok_persona(**_):
+        return PersonaResult(prompt="q", mentioned=False, sentiment=Sentiment.neutral, vis=0, rank=None, quote="",
+                             parts=[], exchanges=[], opportunity="Critical Gap")
+
+    async def grounding(**_):
+        return Sources(citations=[], publishers=[], communities=[]), []
+
+    async def insights(**_):
+        from app.models import CompetitorDiagnosis
+        return CompetitorDiagnosis(rival_wins=["x"], brand_wins=[], gaps=[]), [], []
+
+    def broken_actions(**_):
+        raise ZeroDivisionError("bug")
+
+    monkeypatch.setattr(runner, "run_persona", ok_persona)
+    monkeypatch.setattr(runner, "run_grounding", grounding)
+    monkeypatch.setattr(runner, "generate_insights", insights)
+    monkeypatch.setattr(runner, "build_actions", broken_actions)
+    jobs = JobStore(ttl_seconds=60)
+    job = jobs.create_job(["p1"])
+    await runner.run_job(job.job_id, _request(), jobs, "k")
+    done = jobs.get(job.job_id)
+    assert done.status.value == "complete" and done.result.actions is None
+    assert store.finished == [job.job_id] and not store.refunded
 
 
 async def test_grounding_past_its_deadline_completes_without_sources(monkeypatch, store):

@@ -48,6 +48,9 @@ engineers enjoy reviewing: modular, well-typed, defensively handled, easy to tes
 | Source `personas` (whose question surfaced it), `competitors`, `competitorMentions`, `gap` | measured from the search attribution and page text | `grounding.py` |
 | Source `keywords`, `Publisher.type` | **model inference** (plausibility, not measurement) | `grounding._enrich_sources` |
 | Source `origin` ("Vendor article" tag), and whether a vendor page is an article | **model inference**, labelled in the UI | `grounding._enrich_sources`, `grounding._vendor_articles` |
+| Actions gaps: which personas, leader, bars, evidence answer, targets | personas where a listed competitor is named in more answers than the brand (`samples[].names`), biggest lead first, at most 3; evidence is a stored answer naming the leader and not the brand; targets are competitor-owned sources naming the leader | `actions.build_actions` |
+| Actions gap worth, projected score | the Visibility Score recomputed by the headline functions with the brand added to half / all of the gap persona's answers that miss it, at its own median position and usual tone (#2, neutral if never named), cumulative in gap order | `actions._closed`, `actions._score` |
+| Actions media plan | surfaced sites in the DSP inventory (Singapore only), CPM / formats / volume from the export, "as of" its build date | `actions.build_media_plan`, `inventory.as_of` |
 
 ## Invariants — a change that breaks one is a bug
 

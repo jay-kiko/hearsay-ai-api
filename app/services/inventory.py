@@ -24,6 +24,7 @@ logger = logging.getLogger("hearsay.inventory")
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "sg_inventory.json"
 APPS_PATH = DATA_PATH.with_name("sg_apps.json")
+META_PATH = DATA_PATH.with_name("sg_inventory.meta.json")
 
 _DOMAIN_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}")
 _TRAILING_PAREN_RE = re.compile(r"\(([^()]+)\)\s*$")
@@ -181,6 +182,16 @@ def load_sites() -> dict[str, dict]:
     return {s["domain"]: s for s in sites}
 
 
+@lru_cache
+def as_of() -> str | None:
+    """ISO date the inventory was built from its export, shown beside its CPMs
+    (they go stale). Not the file's mtime: a checkout or image build resets it."""
+    try:
+        return json.loads(META_PATH.read_text(encoding="utf-8")).get("builtOn")
+    except (FileNotFoundError, ValueError, AttributeError):
+        return None
+
+
 # Platforms that host other people's sites on subdomains: buying tumblr.com
 # doesn't target someone.tumblr.com, so only an exact match counts for these.
 _HOSTING_PLATFORMS = {
@@ -228,9 +239,14 @@ def sitelist_fields(domain: str) -> dict | None:
         parts.append(f"{sum(c['bidRequests'] for c in web.values()):,} web bid requests")
     if app:
         parts.append(f"{sum(c['bidRequests'] for c in app.values()):,} in-app bid requests")
+    formats = [*web, *(f"In-app {t}" for t in app)]
     return {
-        "inventory": [*web, *(f"In-app {t}" for t in app)],
+        "inventory": formats,
         "cpm": f"{min(cpms):.2f} - {max(cpms_hi):.2f}",
         "availability": " + ".join(parts),
         "buyable": True,
+        "formats": formats,
+        "cpmMin": min(cpms),
+        "cpmMax": max(cpms_hi),
+        "bidRequests": sum(c["bidRequests"] for c in (*web.values(), *app.values())),
     }

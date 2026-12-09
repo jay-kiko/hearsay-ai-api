@@ -113,3 +113,16 @@ def test_persona_sentiment_ignores_prompts_that_never_named_the_brand():
     result = _aggregate([[analysis(True, Sentiment.positive)], [analysis(False, Sentiment.neutral)],
                          [analysis(False, Sentiment.neutral)]])
     assert result.sentiment == Sentiment.positive
+
+
+def test_each_sample_keeps_its_own_answer_text():
+    from app.models import ResponsePart, Sentiment
+    from app.services.pipeline import _exchange, _PromptAnalysis
+
+    def analysis(text):
+        return _PromptAnalysis(prompt="q", mentioned=False, sentiment=Sentiment.neutral, rank=None, vis=0, quote="",
+                               parts=[ResponsePart(text=text, kind="normal")], names=[])
+
+    exchange = _exchange([analysis("first"), analysis("second"), analysis("third")])
+    assert [s.parts[0].text for s in exchange.samples] == ["first", "second", "third"]
+    assert exchange.parts[0].text == "first"

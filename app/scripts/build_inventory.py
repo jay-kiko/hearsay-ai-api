@@ -13,11 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import date
 
 from app.services import source_quality as sq
 from app.services.inventory import (
     APPS_PATH,
     DATA_PATH,
+    META_PATH,
     add_repaired,
     parse_csv,
     repair_candidates,
@@ -72,6 +74,8 @@ def main(csv_path: str) -> None:
     DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
     DATA_PATH.write_text(json.dumps(parsed.sites, indent=1, ensure_ascii=False), encoding="utf-8")
     APPS_PATH.write_text(json.dumps(parsed.apps, indent=1, ensure_ascii=False), encoding="utf-8")
+    # Shown beside the CPMs as "inventory as of": they go stale.
+    META_PATH.write_text(json.dumps({"builtOn": date.today().isoformat()}, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {len(parsed.sites)} sites to {DATA_PATH}")
     print(f"wrote {len(parsed.apps)} apps to {APPS_PATH}")
     if repairs:

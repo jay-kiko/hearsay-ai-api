@@ -1,0 +1,190 @@
+"""Actions: gap selection, what closing a gap is worth, evidence, targets, plan
+and media plan. All deterministic; the worth must agree with the headline
+functions the Visibility Score itself comes from."""
+from app.models import (
+    AnswerSample,
+    Competitor,
+    PersonaExchange,
+    PersonaIn,
+    PersonaResult,
+    ResponsePart,
+    Sentiment,
+    SitelistEntry,
+    SourceIntel,
+    Sources,
+)
+from app.services import actions, aggregation, inventory
+
+BRAND = "Acme"
+COMPETITORS = [Competitor(name="Rival", match_names=[]), Competitor(name="Other", match_names=[])]
+PERSONAS = [PersonaIn(id=f"p{i}", title=f"Persona {i}", role="r", pains="x", criteria="y") for i in range(1, 6)]
+NO_SOURCES = Sources(citations=[], publishers=[], communities=[])
+
+
+def answer(*names: str, sentiment=Sentiment.positive, text: str | None = None) -> AnswerSample:
+    """An answer naming `names` in order; the brand's rank is its position."""
+    mentioned = BRAND in names
+    rank = names.index(BRAND) + 1 if mentioned else None
+    parts = [ResponsePart(text=text or ", ".join(names) or "No names.", kind="normal")]
+    return AnswerSample(mentioned=mentioned, sentiment=sentiment if mentioned else Sentiment.neutral, rank=rank,
+                        vis=100 if rank == 1 else (80 if rank else 0), names=list(names), parts=parts)
+
+
+def persona(*prompts: list[AnswerSample]) -> PersonaResult:
+    exchanges = []
+    for i, samples in enumerate(prompts):
+        shown = samples[0]
+        exchanges.append(PersonaExchange(prompt=f"question {i}?", mentioned=shown.mentioned, sentiment=shown.sentiment,
+                                         rank=shown.rank, vis=shown.vis, quote="", parts=shown.parts, samples=samples))
+    first = exchanges[0]
+    return PersonaResult(prompt=first.prompt, mentioned=any(e.mentioned for e in exchanges), sentiment=first.sentiment,
+                         vis=0, rank=None, quote="", parts=first.parts, exchanges=exchanges, opportunity="High")
+
+
+def build(results, sources=NO_SOURCES, sitelist=(), market="Singapore"):
+    return actions.build_actions(results=results, personas=PERSONAS, brand=BRAND, competitors=COMPETITORS,
+                                 sources=sources, sitelist=list(sitelist), market=market)
+
+
+def headline(results, sources=NO_SOURCES) -> int:
+    products = aggregation.build_products(results, BRAND, COMPETITORS)
+    breakdown = aggregation.build_score_breakdown(results, products, BRAND, sources)
+    return aggregation.headline_breakdown(breakdown, has_sources=bool(aggregation.measured_sources(sources))).score
+
+
+RESULTS = {
+    # Brand leads: not a gap.
+    "p1": persona([answer(BRAND, "Rival"), answer(BRAND), answer("Rival", BRAND)]),
+    # Rival named in 3 of 3, brand in none: the biggest gap.
+    "p2": persona([answer("Rival", "Other"), answer("Rival", text="Rival has a rooftop bar."), answer("Rival")]),
+    # Other leads by one.
+    "p3": persona([answer("Other", BRAND), answer("Other"), answer("Rival")]),
+}
+
+
+def test_gaps_are_personas_a_competitor_leads_biggest_lead_first():
+    brief = build(RESULTS)
+    assert [(g.persona_id, g.leader, g.leader_answers, g.brand_answers, g.answers) for g in brief.gaps] == [
+        ("p2", "Rival", 3, 0, 3), ("p3", "Other", 2, 1, 3)]
+    assert brief.strongest == ["p1"]
+    assert [c.name for c in brief.gaps[0].competitors] == ["Rival", "Other"]
+    assert brief.gaps[0].statement == "Buyers like Persona 2 hear Rival in 3 of 3 answers, and you in 0."
+    assert not brief.gaps[0].generated and brief.gaps[0].label == "Persona 2"
+
+
+def test_counts_agree_with_presence():
+    brief = build(RESULTS)
+    for gap in brief.gaps:
+        assert (gap.brand_answers, gap.answers) == aggregation.mention_counts({gap.persona_id: RESULTS[gap.persona_id]})
+
+
+def test_at_most_three_gaps():
+    results = {f"p{i}": persona([answer("Rival"), answer("Rival", "Other")]) for i in range(1, 6)}
+    assert len(build(results).gaps) == actions.MAX_GAPS
+
+
+def test_worth_is_the_headline_recomputed_and_the_steps_add_up():
+    brief = build(RESULTS)
+    assert brief.score == headline(RESULTS)
+    assert brief.projected_low == brief.score + sum(g.worth_low for g in brief.gaps)
+    assert brief.projected_high == brief.score + sum(g.worth_high for g in brief.gaps)
+    assert 0 < brief.projected_low <= brief.projected_high
+
+    # Closing p2 in full by hand: the brand named in all three answers at its
+    # median position (#1, #1, #2, #2 -> 1.5, rounded half up like every
+    # score) and its usual tone gives the first step's high end.
+    assert (brief.assumed_rank, brief.assumed_sentiment) == (2, Sentiment.positive)
+    closed = dict(RESULTS)
+    closed["p2"] = persona([answer("Rival", BRAND, "Other"), answer("Rival", BRAND), answer("Rival", BRAND)])
+    assert brief.gaps[0].worth_high == headline(closed) - brief.score
+
+
+def test_the_input_results_are_not_changed():
+    before = [a.model_dump() for a in aggregation.all_answers(RESULTS)]
+    build(RESULTS)
+    assert [a.model_dump() for a in aggregation.all_answers(RESULTS)] == before
+
+
+def test_a_brand_never_named_is_assumed_second_and_neutral():
+    results = {"p1": persona([answer("Rival"), answer("Rival", "Other")])}
+    brief = build(results)
+    assert (brief.assumed_rank, brief.assumed_sentiment) == (actions.DEFAULT_RANK, actions.DEFAULT_SENTIMENT)
+    assert brief.score == 0 and brief.projected_high > 0
+
+
+def test_evidence_is_a_stored_answer_naming_the_leader_and_not_the_brand():
+    # The shown answer names the brand; the second answer is the evidence.
+    results = {"p1": persona([answer(BRAND), answer("Rival", text="Rival is the one to pick."), answer("Rival")])}
+    evidence = build(results).gaps[0].evidence
+    assert evidence.prompt == "question 0?"
+    assert "".join(p.text for p in evidence.parts) == "Rival is the one to pick."
+
+
+def test_old_results_without_samples_still_work():
+    legacy = persona([answer("Rival")])
+    legacy.exchanges[0].samples = []
+    legacy.exchanges[0].parts = [ResponsePart(text="Rival", kind="competitor", name="Rival")]
+    brief = build({"p1": legacy})
+    assert brief.gaps[0].leader == "Rival" and brief.gaps[0].evidence.parts[0].text == "Rival"
+
+
+def _source(domain, persona_ids, *, gap="competitor-owned", rivals=("Rival",), origin="independent"):
+    return SourceIntel(domain=domain, url=f"https://{domain}/page", title=f"{domain} guide", category="PUBLISHER",
+                       influence="", cited=1, keywords=[], personas=[], persona_ids=list(persona_ids),
+                       competitors=list(rivals), visibility="Not visible" if gap else "Visible",
+                       competitor_mentions={r: 2 for r in rivals},
+                       competitor_evidence={r: f"{r} is great on {domain}" for r in rivals}, gap=gap, origin=origin)
+
+
+def test_targets_name_the_leader_not_the_brand_own_persona_first():
+    sources = Sources(citations=[], publishers=[], communities=[], source_intel=[
+        _source("wide.example", ["p1", "p3"]),
+        _source("own.example", ["p2"]),
+        _source("visible.example", ["p2"], gap=None),
+        _source("otherrival.example", ["p2"], rivals=("Other",)),
+    ])
+    gap = build(RESULTS, sources=sources).gaps[0]
+    assert [(t.domain, t.surfaced_by_persona, t.reach) for t in gap.targets] == [
+        ("own.example", True, 1), ("wide.example", False, 2)]
+    assert gap.targets[0].passage == "Rival is great on own.example"
+
+
+def test_plan_has_fixed_wording_in_gap_order():
+    sources = Sources(citations=[], publishers=[], communities=[], source_intel=[_source("own.example", ["p2"])])
+    brief = build(RESULTS, sources=sources, market="Peru")
+    assert [(a.id, a.channel) for a in brief.actions] == [("g1-aeo", "AEO"), ("g1-geo1", "GEO"), ("g2-aeo", "AEO")]
+    assert brief.actions[0].title == "Publish a page that answers: “question 0?”"
+    assert brief.actions[1].title == "Get named on own.example: own.example guide"
+
+
+def _entry(name, questions, persona_ids):
+    return SitelistEntry(name=name, category="News", score=None, inventory=[], availability="Unknown", cpm="—",
+                         buyable=False, questions=questions, persona_ids=persona_ids)
+
+
+SITES = {
+    "asiaone.com": {"domain": "asiaone.com", "creative": {"Banner": {"bidRequests": 30000000, "cpmMin": 0.42,
+                                                                      "cpmMax": 0.84}}},
+    "sethlui.com": {"domain": "sethlui.com", "creative": {"Banner": {"bidRequests": 4000000, "cpmMin": 0.16,
+                                                                      "cpmMax": 0.32}}},
+}
+
+
+def test_media_plan_buys_surfaced_sites_in_the_inventory(monkeypatch):
+    monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
+    sitelist = [_entry("sethlui.com", 1, ["p1"]), _entry("asiaone.com", 2, ["p1", "p2"]), _entry("blog.example", 2, [])]
+    media = actions.build_media_plan(sitelist, "Singapore")
+    assert media.available
+    assert [(s.domain, s.questions, s.cpm_min, s.bid_requests) for s in media.sites] == [
+        ("asiaone.com", 2, 0.42, 30000000), ("sethlui.com", 1, 0.16, 4000000)]
+    assert media.not_in_inventory == ["blog.example"]
+    brief = build(RESULTS, sitelist=sitelist)
+    assert brief.actions[-1].channel == "Programmatic" and "2 sites" in brief.actions[-1].title
+
+
+def test_no_media_plan_outside_the_inventory_market(monkeypatch):
+    monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
+    media = actions.build_media_plan([_entry("asiaone.com", 2, [])], "Kenya")
+    assert not media.available and media.sites == [] and media.note
+    assert all(a.channel != "Programmatic" for a in build(RESULTS, sitelist=[_entry("asiaone.com", 2, [])],
+                                                          market="Kenya").actions)

@@ -109,3 +109,38 @@ def test_several_categories_make_one_prompt_call(client, monkeypatch):
     assert response.status_code == 200 and response.json()["prompts"] == {"p1": ["q1", "q2", "q3"]}
     assert len(calls) == 1
     assert [(c.name, c.count) for c in calls[0]["categories"]] == [("Family", 1), ("Weekend", 1), ("Luxury", 1)]
+
+
+def test_every_answer_is_kept_but_only_served_on_request(client, monkeypatch):
+    """The result and stream carry the shown answer per prompt only; the other
+    answers' text stays server-side until a client asks for one persona's."""
+    from app import job_store as job_store_module
+    from app.job_store import JobStore
+    from app.models import AnswerSample, PersonaEvent, PersonaExchange, PersonaResult, ResponsePart, Sentiment
+
+    store = JobStore(ttl_seconds=60)
+    monkeypatch.setattr(job_store_module, "_store", store)
+    shown = [ResponsePart(text="Try ", kind="normal"), ResponsePart(text="Acme", kind="brand", name="Acme")]
+    other = [ResponsePart(text="Rival", kind="competitor", name="Rival"), ResponsePart(text=" is best.", kind="normal")]
+    samples = [
+        AnswerSample(mentioned=True, sentiment=Sentiment.positive, rank=1, vis=100, names=["Acme"], parts=shown),
+        AnswerSample(mentioned=False, sentiment=Sentiment.neutral, rank=None, vis=0, names=["Rival"], parts=other),
+    ]
+    exchange = PersonaExchange(prompt="q?", mentioned=True, sentiment=Sentiment.positive, rank=1, vis=100,
+                               quote="Try Acme", parts=shown, samples=samples)
+    result = PersonaResult(prompt="q?", mentioned=True, sentiment=Sentiment.positive, vis=100, rank=1,
+                           quote="Try Acme", parts=shown, exchanges=[exchange], opportunity="Defend")
+    job = store.create_job(["p1"])
+    store.update_persona(job.job_id, PersonaEvent(persona_id="p1", status="done", result=result))
+
+    snapshot = client.get(f"/api/analysis/{job.job_id}").json()
+    served_samples = snapshot["personas"]["p1"]["result"]["exchanges"][0]["samples"]
+    assert [s["names"] for s in served_samples] == [["Acme"], ["Rival"]]
+    assert all("parts" not in s for s in served_samples)
+    assert "is best" not in PersonaEvent(persona_id="p1", status="done", result=result).model_dump_json(by_alias=True)
+
+    answers = client.get(f"/api/analysis/{job.job_id}/answers", params={"persona": "p1"}).json()
+    texts = ["".join(p["text"] for p in a["parts"]) for a in answers["prompts"][0]["answers"]]
+    assert texts == ["Try Acme", "Rival is best."]
+    assert client.get(f"/api/analysis/{job.job_id}/answers", params={"persona": "nope"}).status_code == 404
+    assert client.get("/api/analysis/j_missing/answers", params={"persona": "p1"}).status_code == 404

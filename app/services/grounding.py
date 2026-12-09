@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from typing import NamedTuple
 
 from app.config import get_settings
 from app.models import (
@@ -415,7 +416,8 @@ async def _enrich_sources(
 
 
 def _build_sitelist(
-    publishers: list[Publisher], reach: dict[str, int], questions: int, *, use_inventory: bool = False
+    publishers: list[Publisher], reach: dict[str, int], questions: int, *, use_inventory: bool = False,
+    persona_ids: dict[str, list[str]] | None = None,
 ) -> list[SitelistEntry]:
     """`score` is reach: the share of buyer questions that surfaced the site.
     CPM / availability / creative types come from the Singapore programmatic
@@ -433,6 +435,12 @@ def _build_sitelist(
                 availability=fields["availability"] if fields else "Unknown",
                 cpm=fields["cpm"] if fields else "—",
                 buyable=bool(fields and fields["buyable"]),
+                questions=reach.get(publisher.name, 0),
+                persona_ids=(persona_ids or {}).get(publisher.name, []),
+                formats=fields["formats"] if fields else [],
+                cpm_min=fields["cpmMin"] if fields else None,
+                cpm_max=fields["cpmMax"] if fields else None,
+                bid_requests=fields["bidRequests"] if fields else None,
             )
         )
     return entries
@@ -466,18 +474,27 @@ def empty_sources(note: str, queries: list[SourceQuery] | None = None) -> tuple[
                    coverage_note=note), []
 
 
-def _questions_to_search(personas: list[PersonaIn], prompts: dict[str, list[str]]) -> list[tuple[str, str]]:
-    """(persona title, question) — one buyer question per persona, rotating
+class _Asked(NamedTuple):
+    """One searched buyer question. Indexed as (title, question) throughout;
+    the id joins sources to personas exactly, since titles can repeat."""
+
+    title: str
+    question: str
+    persona_id: str
+
+
+def _questions_to_search(personas: list[PersonaIn], prompts: dict[str, list[str]]) -> list[_Asked]:
+    """(persona title, question, id) — one buyer question per persona, rotating
     through the prompt list by persona position: prompts generated across
     several categories are concatenated per persona, so always taking [0]
     searched only the first category. Deterministic: the same personas/prompts
     search the same questions."""
     with_prompts = [p for p in personas if prompts.get(p.id)]
-    return [(p.title, prompts[p.id][i % len(prompts[p.id])]) for i, p in enumerate(with_prompts)]
+    return [_Asked(p.title, prompts[p.id][i % len(prompts[p.id])], p.id) for i, p in enumerate(with_prompts)]
 
 
 def _screen_searches(
-    responses: list, asked: list[tuple[str, str]], market: str | None,
+    responses: list, asked: list[_Asked], market: str | None,
     brand: str, competitors: list[Competitor], names: list[str],
 ) -> tuple[list[dict], list[SourceQuery], dict[str, str], set[str]]:
     """Hits tagged with the questions (0-based) that surfaced them, minus
@@ -674,6 +691,9 @@ class _Measured:
     # no reader could open them (their reach is still measured).
     sitelist_publishers: list[Publisher] = field(default_factory=list)
     reach_by_domain: dict[str, int] = field(default_factory=dict)
+    # Ids of the personas whose question surfaced each domain, sources and
+    # sitelist-only domains alike.
+    persona_ids_by_domain: dict[str, list[str]] = field(default_factory=dict)
     unreadable: int = 0
 
 
@@ -761,7 +781,7 @@ def _measure_sources(
     checks: dict[str, sq.PageCheck],
     classified: _ClassifiedDomains,
     enrichment: dict[str, dict],
-    asked: list[tuple[str, str]],
+    asked: list[_Asked],
     count_brand,
     brand_texts,
     brand: str,
@@ -822,9 +842,11 @@ def _measure_sources(
         readable = bool(best.body) and check.readable
         visibility = sq.visibility_from_evidence(brand_evidence, page_readable=readable)
         surfaced_by = sorted({asked[i][0] for i in question_ids})
+        surfaced_ids = sorted({asked[i][2] for i in question_ids})
         publisher = None if is_community else Publisher(name=domain, type=publisher_type, mentions=page_count)
 
         out.reach_by_domain[domain] = reach
+        out.persona_ids_by_domain[domain] = surfaced_ids
         if publisher:
             out.sitelist_publishers.append(publisher)
         if visibility == sq.UNVERIFIED:
@@ -841,17 +863,25 @@ def _measure_sources(
             SourceIntel(
                 domain=domain,
                 url=best.url,
+                title=best.title,
                 category=category,
                 influence=_reach_label(reach, len(asked)),
                 cited=page_count,
                 keywords=clean_str_list(entry.get("keywords")),
                 personas=surfaced_by,
+                persona_ids=surfaced_ids,
                 competitors=list(competitor_evidence),
                 visibility=visibility,
                 mentions=brand_evidence,
                 evidence=sq.evidence_snippet([best], count_brand),
                 link=sq.text_fragment_link(best.url, sq.first_mention_text(best, brand_texts)),
                 competitor_mentions=competitor_evidence,
+                # The passage naming each competitor, found the same way as
+                # the brand's: what an outreach target is quoted with.
+                competitor_evidence={
+                    name: snippet for name in competitor_evidence
+                    if (snippet := sq.evidence_snippet([best], competitor_counters[name]))
+                },
                 gap=sq.gap_for(visibility, competitor_evidence),
                 read_from_copy=_copy_date(check.retrieved_at),
                 origin="vendor" if entry.get("origin") == "vendor" else "independent",
@@ -861,7 +891,7 @@ def _measure_sources(
 
 
 def _coverage_note(
-    asked: list[tuple[str, str]],
+    asked: list[_Asked],
     query_log: list[SourceQuery],
     queries: dict[str, str],
     errored: set[str],
@@ -872,7 +902,7 @@ def _coverage_note(
     discusses this" (invariant 7)."""
     all_failed = bool(queries) and len(errored) == len(queries)
     searched = {q.question for q in query_log if q.question and not q.dropped and not q.failed}
-    skipped = [title for title, question in asked if question not in searched]
+    skipped = [a[0] for a in asked if a[1] not in searched]
     notes = []
     if all_failed:
         notes.append("Every source search failed this run, so no sources could be found.")
@@ -913,7 +943,7 @@ async def run_grounding(
     asked = _questions_to_search(personas, prompts)
     if not asked:
         return empty_sources("No buyer questions to search, so no sources were researched.")
-    questions = [q for _, q in asked]
+    questions = [a[1] for a in asked]
 
     try:
         responses = await _search_each(
@@ -1014,6 +1044,7 @@ async def run_grounding(
     )
     use_inventory = settings.sitelist_inventory and inventory.applies_to(market) and bool(inventory.load_sites())
     sitelist = _build_sitelist(
-        measured.sitelist_publishers, measured.reach_by_domain, len(asked), use_inventory=use_inventory
+        measured.sitelist_publishers, measured.reach_by_domain, len(asked), use_inventory=use_inventory,
+        persona_ids=measured.persona_ids_by_domain,
     )
     return sources, sitelist

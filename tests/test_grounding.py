@@ -239,6 +239,9 @@ async def test_brand_and_competitors_are_measured_and_gap_classified(calls):
     assert rival.competitor_mentions == {"Royal Caribbean": rival.competitor_mentions["Royal Caribbean"]}
     assert rival.competitor_mentions["Royal Caribbean"] >= 2
     assert rival.competitors == ["Royal Caribbean"] and rival.gap == "competitor-owned"
+    # Actions quotes the passage naming the competitor, taken from the linked page.
+    assert "Royal Caribbean" in rival.competitor_evidence["Royal Caribbean"]
+    assert rival.title
 
 
 async def test_sources_are_attributed_to_the_persona_whose_question_surfaced_them(calls):
@@ -246,6 +249,8 @@ async def test_sources_are_attributed_to_the_persona_whose_question_surfaced_the
     by = {s.domain: s for s in sources.source_intel}
     assert by["momblog.example"].personas == ["School Holiday Parents"]
     assert by["rivalblog.example"].personas == ["Weekend Couple"]
+    titles = {p.id: p.title for p in PERSONAS}
+    assert all([titles[i] for i in s.persona_ids] == s.personas for s in sources.source_intel)
     assert {q.persona for q in sources.queries} == {"School Holiday Parents", "Weekend Couple"}
     assert sources.coverage_note is None
 

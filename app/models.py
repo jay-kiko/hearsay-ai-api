@@ -344,6 +344,11 @@ class AnswerSample(CamelModel):
     # Canonical names of every brand the answer names, in order: the brand,
     # listed competitors, and unlisted brands found in the text itself.
     names: list[str] = Field(default_factory=list)
+    # The answer itself, kept server-side and never serialised: the result and
+    # the progress stream carry only the shown answer per prompt, so their size
+    # stays flat as answers per prompt (and later, assistants) grow. Actions
+    # quotes from it; GET /api/analysis/{id}/answers serves it on request.
+    parts: list[ResponsePart] = Field(default_factory=list, exclude=True)
 
 
 class PersonaExchange(CamelModel):
@@ -525,6 +530,8 @@ class Community(CamelModel):
 class SourceIntel(CamelModel):
     domain: str
     url: str
+    # The linked page's title.
+    title: str = ""
     category: str
     # Reach label, e.g. "High reach · 3 of 4 buyer questions": how many of the
     # brand-free buyer questions surfaced this domain.
@@ -535,6 +542,8 @@ class SourceIntel(CamelModel):
     # (named on its pages, most first) are measured — see grounding.py.
     keywords: list[str]
     personas: list[str]
+    # The same personas by id: titles are for display and can repeat.
+    persona_ids: list[str] = Field(default_factory=list)
     competitors: list[str]
     # `visibility` is NOT inferred: it's derived from `mentions`, the brand's
     # evidence on this domain's pages (page text, title, quoted passages, URL
@@ -556,6 +565,9 @@ class SourceIntel(CamelModel):
     read_from_copy: str | None = None
     # Same measure as `mentions`, per competitor named on these pages.
     competitor_mentions: dict[str, int] = Field(default_factory=dict)
+    # Per competitor named on the page, the passage naming them (found like
+    # `evidence`): what Actions quotes for an outreach target.
+    competitor_evidence: dict[str, str] = Field(default_factory=dict)
     # Only when not visible: "competitor-owned" (rivals named here) or "open".
     gap: Literal["competitor-owned", "open"] | None = None
     # Model inference, labelled as such in the UI: "vendor" = written by a
@@ -598,6 +610,119 @@ class SitelistEntry(CamelModel):
     availability: str
     cpm: str
     buyable: bool
+    # Measured from the search: how many buyer questions surfaced the site, and
+    # whose (persona ids).
+    questions: int = 0
+    persona_ids: list[str] = Field(default_factory=list)
+    # From the DSP inventory, when the site is in it (else empty / None): the
+    # same figures as `inventory` / `cpm` / `availability`, as numbers.
+    formats: list[str] = Field(default_factory=list)
+    cpm_min: float | None = None
+    cpm_max: float | None = None
+    bid_requests: int | None = None
+
+
+# ── Actions (app.services.actions) ───────────────────────────────────
+# Every number here is measured or computed; generated text is the gap
+# `statement` / `label` and only when `generated` says so.
+
+class NamedCount(CamelModel):
+    name: str
+    answers: int
+
+
+class GapEvidence(CamelModel):
+    """A stored answer naming the leader and not the brand, quoted whole."""
+
+    prompt: str
+    parts: list[ResponsePart]
+
+
+class GapTarget(CamelModel):
+    """A source page naming the gap's leader and not the brand."""
+
+    domain: str
+    url: str
+    link: str
+    title: str
+    # The page's passage naming the leader; empty when only its slug did.
+    passage: str
+    # Buyer questions that found the page.
+    reach: int
+    # Found by this persona's own question, not another's.
+    surfaced_by_persona: bool
+    origin: Literal["independent", "vendor"] = "independent"
+
+
+class Gap(CamelModel):
+    id: str
+    persona_id: str
+    persona: str
+    # Short name for the chart and plan; the persona title unless generated.
+    label: str
+    statement: str
+    # True when `statement` / `label` were written by the model and passed the
+    # checks in insights_gen; False for the plain fallback.
+    generated: bool = False
+    # Phrases the leader is credited with, each found word for word in an
+    # answer that names it (insights_gen); empty until then.
+    credited: list[str] = Field(default_factory=list)
+    answers: int
+    brand_answers: int
+    leader: str
+    leader_answers: int
+    # The leader and the next listed competitor, by answers naming them.
+    competitors: list[NamedCount]
+    evidence: GapEvidence | None
+    targets: list[GapTarget]
+    # Visibility points this gap adds, closed in half / all of the answers that
+    # miss the brand, taken in gap order so they add up to the projection.
+    worth_low: int
+    worth_high: int
+
+
+class ActionItem(CamelModel):
+    id: str
+    channel: Literal["AEO", "GEO", "Programmatic"]
+    title: str
+    gap_id: str | None = None
+    url: str | None = None
+
+
+class MediaSite(CamelModel):
+    domain: str
+    questions: int
+    persona_ids: list[str]
+    formats: list[str]
+    cpm_min: float
+    cpm_max: float
+    bid_requests: int
+
+
+class MediaPlan(CamelModel):
+    # False outside the markets the DSP inventory covers (Singapore today).
+    available: bool
+    sites: list[MediaSite] = Field(default_factory=list)
+    # Surfaced sites not in the inventory: bought direct, or reached by outreach.
+    not_in_inventory: list[str] = Field(default_factory=list)
+    inventory_as_of: str | None = None
+    note: str | None = None
+
+
+class ActionsBrief(CamelModel):
+    score: int
+    # The Visibility Score with every gap closed in half / all of its answers.
+    projected_low: int
+    projected_high: int
+    # The position and tone the brand is assumed to get where it is added:
+    # its own median where it is named (or #2, neutral if it never is).
+    assumed_rank: int
+    assumed_sentiment: Sentiment
+    gaps: list[Gap]
+    # Personas where no listed competitor is named more often than the brand.
+    strongest: list[str]
+    actions: list[ActionItem]
+    media: MediaPlan
 
 
 class AnalysisComplete(CamelModel):
@@ -610,6 +735,7 @@ class AnalysisComplete(CamelModel):
     opportunities: list[Opportunity]
     radar: list[RadarCategory]
     headline: HeadlineBreakdown | None = None
+    actions: ActionsBrief | None = None
     # Set when diagnosis/opportunities/radar are empty because the insights step
     # failed or ran out of time, so the client can say so instead of showing
     # empty tabs.
@@ -620,6 +746,26 @@ class JobStatus(str, Enum):
     running = "running"
     complete = "complete"
     error = "error"
+
+
+class AnswerOut(CamelModel):
+    """One stored answer, served on request (AnswerSample.parts is never in the result)."""
+
+    mentioned: bool
+    sentiment: Sentiment
+    rank: int | None
+    names: list[str]
+    parts: list[ResponsePart]
+
+
+class PromptAnswers(CamelModel):
+    prompt: str
+    answers: list[AnswerOut]
+
+
+class PersonaAnswers(CamelModel):
+    persona_id: str
+    prompts: list[PromptAnswers]
 
 
 class JobSnapshot(CamelModel):

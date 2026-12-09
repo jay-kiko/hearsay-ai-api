@@ -59,6 +59,7 @@ default 10) — see [Access codes](#access-codes) below.
 | `POST /api/analysis` | Spends one use of the access code, kicks off a job, returns `{ jobId }` immediately — the actual work happens after the response is sent. |
 | `GET /api/analysis/{jobId}/stream` | SSE: one `persona` event per completed persona, then one `complete` event with the full result. |
 | `GET /api/analysis/{jobId}` | Polling fallback — same shape as the SSE `complete` payload, for reconnects. |
+| `GET /api/analysis/{jobId}/answers?persona={id}` | Every answer to one persona's prompts, with its text. The result carries only the shown answer per prompt; the others are loaded on request. |
 | `POST /admin/codes?count=&uses=` | Mint codes over HTTP. Disabled (503) unless `ADMIN_SECRET` is set. |
 | `GET /admin/codes` | List all codes and their state. |
 | `DELETE /admin/codes/{code}` | Soft-revoke — code stays in the table (audit trail), becomes permanently unusable. |
