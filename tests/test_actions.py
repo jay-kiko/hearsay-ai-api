@@ -68,8 +68,61 @@ def test_gaps_are_personas_a_competitor_leads_biggest_lead_first():
         ("p2", "Rival", 3, 0, 3), ("p3", "Other", 2, 1, 3)]
     assert brief.strongest == ["p1"]
     assert [c.name for c in brief.gaps[0].competitors] == ["Rival", "Other"]
-    assert brief.gaps[0].statement == "Buyers like Persona 2 hear Rival in 3 of 3 answers, and you in 0."
+    assert brief.gaps[0].statement == "Buyers like Persona 2 hear Rival in 3 of 3 answers on 1 of their questions, and you in 0."
     assert not brief.gaps[0].generated and brief.gaps[0].label == "Persona 2"
+
+
+def test_a_question_lost_inside_a_persona_the_brand_leads_is_a_gap():
+    # Live (Acrobat): it led every persona overall, yet was in 0 of 6 answers on
+    # one question. Summed per persona, that loss was invisible.
+    results = {"p1": persona(
+        [answer(BRAND), answer(BRAND, "Rival"), answer(BRAND)],
+        [answer(BRAND), answer(BRAND), answer(BRAND, "Other")],
+        [answer("Rival", "Other"), answer("Rival"), answer("Other")],   # lost: Acme in none
+    )}
+    [gap] = build(results).gaps
+    assert (gap.kind, gap.leader, [q.prompt for q in gap.questions]) == ("named_instead", "Rival", ["question 2?"])
+    # Counted over the lost question, not the whole persona.
+    assert (gap.leader_answers, gap.brand_answers, gap.answers) == (2, 0, 3)
+    assert gap.worth_high > 0 and build(results).strongest == []
+
+
+def test_a_brand_not_on_the_list_can_lead_a_gap():
+    results = {"p1": persona([answer("ilovepdf"), answer("ilovepdf", "Rival"), answer("ilovepdf")])}
+    [gap] = build(results).gaps
+    assert (gap.leader, gap.leader_answers) == ("ilovepdf", 3)
+    assert [c.name for c in gap.competitors] == ["ilovepdf", "Rival"]
+
+
+def test_one_odd_answer_is_not_a_gap_but_being_in_none_is():
+    tied = {"p1": persona([answer(BRAND), answer("Rival"), answer("Other")])}       # Rival 1, Acme 1
+    assert build(tied).gaps == []
+    absent = {"p1": persona([answer("Rival"), answer("Other"), answer("Third")])}   # Acme in none
+    assert [g.leader for g in build(absent).gaps] == ["Rival"]
+    nothing_named = {"p1": persona([answer(), answer(), answer()])}                 # measures nothing
+    assert build(nothing_named).gaps == []
+
+
+def neg(*names, text=None):
+    return answer(*names, sentiment=Sentiment.negative, text=text)
+
+
+def test_negative_answers_are_a_tone_gap_once_they_are_a_pattern():
+    # 2 of 6 answers naming Acme are negative: a third, so a gap, listed after
+    # the named-instead gaps whatever its points.
+    results = {**RESULTS, "p4": persona([neg(BRAND), neg(BRAND, "Rival"), answer(BRAND)], [answer(BRAND)] * 3)}
+    brief = build(results)
+    [tone] = [g for g in brief.gaps if g.kind == "tone"]
+    assert brief.gaps[-1] is tone and (tone.negative_answers, tone.answers, tone.leader) == (2, 6, "")
+    assert [q.prompt for q in tone.questions] == ["question 0?"] and tone.questions[0].negative_answers == 2
+    assert tone.evidence.prompt == "question 0?" and tone.targets == []
+    assert tone.statement == "2 of the 6 answers to Persona 4 that name you describe you negatively."
+    assert tone.worth_high >= tone.worth_low >= 0
+    assert brief.projected_high == sum(g.worth_high for g in brief.gaps) + brief.score
+    assert any(a.channel == "AEO" and a.gap_id == tone.id for a in brief.actions)
+    # One unlucky answer is not a pattern.
+    once = {"p1": persona([neg(BRAND), answer(BRAND), answer(BRAND)], [answer(BRAND)] * 3)}
+    assert [g for g in build(once).gaps if g.kind == "tone"] == []
 
 
 def test_counts_agree_with_presence():
@@ -315,6 +368,31 @@ def test_a_page_topic_titles_the_aeo_action_only_if_it_passes():
         assert out.actions[0].title == "Publish a page covering the 1 question Rival wins", bad
 
 
+def test_a_tone_gaps_phrases_are_quoted_from_its_negative_answers():
+    results = {"p1": persona([neg(BRAND, text="Acme blocks you after one file. Rival is free."),
+                              neg(BRAND, text="Acme is pricey for students."), answer(BRAND)])}
+    brief = build(results, market="Kenya")
+    [tone] = brief.gaps
+    out = actions.apply_generated(brief, {"gaps": [{"id": tone.id, "label": "Student pricing", "statement":
+                                                    "2 of 3 answers call you pricey for students.",
+                                                    "credited": ["blocks you after one file", "is free",
+                                                                 "pricey for students"]}], "verdict": ""},
+                                  results=results, brand=BRAND, competitors=COMPETITORS, brand_match_names=[BRAND])
+    gap = out.gaps[0]
+    # "is free" sits in a sentence naming Rival, not Acme.
+    assert gap.credited == ["blocks you after one file", "pricey for students"]
+    assert gap.generated and gap.statement.startswith("2 of 3")
+
+
+def test_with_no_gaps_the_verdict_is_never_generated():
+    results = {"p1": persona([answer(BRAND)] * 3)}
+    brief = build(results, market="Kenya")
+    assert brief.gaps == [] and "No brand beats you" in brief.verdict
+    out = actions.apply_generated(brief, {"gaps": [], "verdict": "Closing them holds at 100 to 100."},
+                                  results=results, brand=BRAND, competitors=COMPETITORS, brand_match_names=[BRAND])
+    assert not out.verdict_generated
+
+
 def test_the_verdict_may_only_use_given_numbers():
     brief = build(WORDED, market="Kenya")
     assert brief.verdict and not brief.verdict_generated  # the plain fallback
@@ -351,3 +429,16 @@ def test_the_model_is_given_counts_and_real_answers_only():
     assert first["answersNamingLeader"] == "3 of 3" and first["answersNamingYou"] == "0 of 3"
     assert first["answersNamingLeaderNotYou"][0] == "Rival has a late rooftop bar. Other is cheaper."
     assert [p["id"] for p in given["topicPersonas"]] == ["p2", "p3"]
+
+
+def test_the_competitors_tab_lists_the_same_gaps_with_the_same_counts():
+    from app.services import insights_gen
+    results = {**RESULTS, "p4": persona([neg(BRAND), neg(BRAND), answer(BRAND)])}
+    brief = build(results)
+    assert actions.diagnosis_gaps(brief) == [
+        "Persona 2: Rival in 3 of 3 answers, you in 0",
+        "Persona 3: Other in 2 of 3 answers, you in 1",
+        "Persona 4: 2 of 3 answers naming you are negative",
+    ]
+    # With an Actions brief the insights model writes no gap list of its own.
+    assert "gaps" not in insights_gen._schema(True)["properties"] and "gaps" in insights_gen._schema(False)["properties"]

@@ -81,7 +81,7 @@ def _response_for(query, leak=False):
 
 
 ORIGINS = {"reddit.com": "independent", "momblog.example": "independent", "deadblog.example": "independent",
-           "noevidence.example": "independent", "rivalblog.example": "vendor",
+           "noevidence.example": "independent", "rivalblog.example": "independent",
            "cruisedeals.example": "affiliate", "brandlookup.example": "independent"}
 
 
@@ -111,8 +111,7 @@ def calls(monkeypatch):
     # tests below set their own.
     monkeypatch.setattr(grounding, "_SEARCHES_PER_PERSONA", 1)
     monkeypatch.setattr(grounding, "_TARGET_DOMAINS", 0)
-    seen = {"search": [], "filter_user": None, "filter_system": None, "web_fetch": [], "web_fetch_pages": {},
-            "page_kinds": {}, "page_kind_user": None}
+    seen = {"search": [], "filter_user": None, "filter_system": None, "web_fetch": [], "web_fetch_pages": {}}
 
     def install(leak=False):
         async def fake_web_search(**kw):
@@ -123,10 +122,6 @@ def calls(monkeypatch):
             if tool_name == grounding._FILTER_TOOL_NAME:
                 seen["filter_user"], seen["filter_system"] = user, system
                 return {"relevantPages": [n for n, u in _filter_pages(user).items() if sq.host_of(u) in ORIGINS]}
-            if tool_name == grounding._PAGE_KIND_TOOL_NAME:
-                seen["page_kind_user"] = user
-                urls = [line[5:] for line in user.splitlines() if line.startswith("URL: ")]
-                return {"pages": [{"url": u, "kind": seen["page_kinds"].get(u, "article")} for u in urls]}
             return {"sources": [{"domain": d, "type": "Community" if d == "reddit.com" else "Blog",
                                  "keywords": ["cruise"], "origin": o} for d, o in ORIGINS.items()]}
 
@@ -328,8 +323,6 @@ async def test_model_returned_domains_are_normalised(calls, monkeypatch):
     async def www_everywhere(*, tool_name, user="", **_):
         if tool_name == grounding._FILTER_TOOL_NAME:
             return {"relevantPages": [*_filter_pages(user), "2", None, 999]}  # strings and junk tolerated
-        if tool_name == grounding._PAGE_KIND_TOOL_NAME:
-            return {"pages": [{"url": line[5:], "kind": "article"} for line in user.splitlines() if line.startswith("URL: ")]}
         return {"sources": [{"domain": f"WWW.{d.upper()}", "type": "Blog", "keywords": [], "origin": o}
                             for d, o in ORIGINS.items()]}
 
@@ -630,34 +623,15 @@ def test_coverage_note_says_none_rather_than_only_zero():
     assert grounding._coverage_note(asked, log, {"0:a": "q"}, set(), one).startswith("Only 1 usable source came")
 
 
-async def test_vendor_articles_are_shown_labelled_and_stores_never(calls):
-    sources, _ = await _run()
-    origin = {s.domain: s.origin for s in sources.source_intel}
-    assert origin["rivalblog.example"] == "vendor"
-    assert origin["reddit.com"] == "independent"
-    assert "cruisedeals.example" not in origin  # a store ("affiliate"), never a source
-
-
-async def test_a_vendor_page_selling_itself_is_not_a_source(calls):
-    calls["page_kinds"]["https://rivalblog.example/couples"] = "product_or_service"
-    sources, _ = await _run()
-    assert "rivalblog.example" not in {s.domain for s in sources.source_intel}
-    # only vendor pages are checked; independent ones never are
-    assert "rivalblog.example" in calls["page_kind_user"] and "reddit.com" not in calls["page_kind_user"]
-
-
-async def test_vendor_pages_are_hidden_when_their_check_fails(calls, monkeypatch):
-    real = grounding.call_structured
-
-    async def page_check_fails(*, tool_name, **kw):
-        if tool_name == grounding._PAGE_KIND_TOOL_NAME:
-            raise RuntimeError("down")
-        return await real(tool_name=tool_name, **kw)
-
-    monkeypatch.setattr(grounding, "call_structured", page_check_fails)
-    sources, _ = await _run()
-    domains = {s.domain for s in sources.source_intel}
-    assert "rivalblog.example" not in domains and "reddit.com" in domains
+async def test_vendor_articles_and_stores_are_never_sources(calls, monkeypatch):
+    """Vendor articles were shown labelled until 2026-12-09: a vendor's blog is
+    neither a place to get named nor one to buy ads on, so it's dropped."""
+    monkeypatch.setitem(ORIGINS, "rivalblog.example", "vendor")
+    sources, sitelist = await _run()
+    shown = {s.domain for s in sources.source_intel}
+    assert "rivalblog.example" not in shown and "rivalblog.example" not in {e.name for e in sitelist}
+    assert "reddit.com" in shown
+    assert "cruisedeals.example" not in shown  # a store ("affiliate"), never a source
 
 
 def test_front_pages_are_never_source_links():
@@ -699,8 +673,6 @@ async def test_the_relevance_filter_judges_each_page_not_its_domain(monkeypatch)
         if tool_name == grounding._FILTER_TOOL_NAME:
             seen["pages"] = _filter_pages(user)
             return {"relevantPages": [n for n, u in seen["pages"].items() if "protector" not in u]}
-        if tool_name == grounding._PAGE_KIND_TOOL_NAME:
-            return {"pages": [{"url": line[5:], "kind": "article"} for line in user.splitlines() if line.startswith("URL: ")]}
         return {"sources": [{"domain": "artblog.example", "type": "Blog", "keywords": [], "origin": "independent"}]}
 
     async def pages(urls, **_):

@@ -31,6 +31,16 @@ def test_overview_sentiment_uses_only_prompts_that_mentioned_the_brand():
     assert aggregation.build_overview(results, 50).avg_sentiment == Sentiment.positive
 
 
+def test_the_sentiment_card_counts_answers_as_the_breakdown_does():
+    # Live: the card read "5 positive · 0 negative" (one per persona) beside a
+    # breakdown of "25 positive · 0 neutral · 6 negative" (every answer).
+    exchanges = [_ex(True, Sentiment.positive)] * 5 + [_ex(True, Sentiment.negative)] * 2 + [_ex(False, Sentiment.neutral)]
+    results = {"p1": PersonaResult(prompt="q", mentioned=True, sentiment=Sentiment.positive, vis=0, rank=1, quote="",
+                                   parts=[], opportunity="Defend", exchanges=exchanges)}
+    overview = aggregation.build_overview(results, 50)
+    assert (overview.positive, overview.neutral, overview.negative) == (5, 0, 2)
+
+
 def test_one_bad_insight_entry_does_not_drop_the_rest():
     radar = insights_gen._parse_each([{"name": "x", "score": 150}, {"name": "y"}, "junk"], RadarCategory)
     assert [r.name for r in radar] == ["x"]

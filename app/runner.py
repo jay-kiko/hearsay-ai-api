@@ -28,7 +28,7 @@ from app.models import (
 )
 from app import reports
 from app.services import aggregation
-from app.services.actions import apply_generated, build_actions, generation_input
+from app.services.actions import apply_generated, build_actions, diagnosis_gaps, generation_input
 from app.services.grounding import empty_sources, run_grounding
 from app.services.anthropic_client import job_id_var
 from app.services.insights_gen import generate_insights
@@ -267,6 +267,8 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
                 )
             except Exception:
                 logger.exception("job %s: checking the Actions wording failed, keeping the fallback", job_id)
+            # One list of gaps: the Competitors tab shows the Actions gaps.
+            competitor_diagnosis = competitor_diagnosis.model_copy(update={"gaps": diagnosis_gaps(actions)})
         logger.info("job %s: insights %s in %.1fs; job total %.1fs", job_id,
                     "left out" if insights_note else "finished", time.monotonic() - insights_started,
                     time.monotonic() - started)

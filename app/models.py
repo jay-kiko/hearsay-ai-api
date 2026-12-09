@@ -405,6 +405,11 @@ class Overview(CamelModel):
     total: int
     mention_rate: float
     avg_sentiment: Sentiment
+    # Answers naming the brand, by tone: the counts behind avg_sentiment and
+    # the breakdown's Sentiment (the card counted personas until 2026-12-09).
+    positive: int = 0
+    neutral: int = 0
+    negative: int = 0
     top_competitor: str | None
     failed_count: int = 0  # personas whose pipeline errored out entirely, excluded from the stats above
     # Prompts that couldn't be answered (inside personas that otherwise
@@ -634,13 +639,15 @@ class GapEvidence(CamelModel):
 
 
 class GapQuestion(CamelModel):
-    """A question of the gap persona's that the leader wins: at least one of its
-    answers names the leader and not the brand. Counts over its answers."""
+    """One of the questions behind a gap (actions._lost_question for a
+    "named_instead" gap; one with a negative answer for a "tone" gap).
+    Counts over its answers."""
 
     prompt: str
     answers: int
     leader_answers: int
     brand_answers: int
+    negative_answers: int = 0
 
 
 class GapTarget(CamelModel):
@@ -660,7 +667,17 @@ class GapTarget(CamelModel):
 
 
 class Gap(CamelModel):
+    """One persona's gap, the only definition of one: both the Actions tab and
+    the Competitors tab's "biggest visibility gaps" show these.
+
+    "named_instead": the persona's questions where another brand (listed or
+    not) beats the brand, or the brand is in none of the answers; the counts
+    below are over those questions. "tone": answers naming the brand are
+    negative often enough to be a pattern (actions.TONE_MIN_NEGATIVE); the
+    counts are over the persona's answers that name it."""
+
     id: str
+    kind: Literal["named_instead", "tone"] = "named_instead"
     persona_id: str
     persona: str
     # Short name for the chart and plan; the persona title unless generated.
@@ -674,9 +691,12 @@ class Gap(CamelModel):
     credited: list[str] = Field(default_factory=list)
     answers: int
     brand_answers: int
+    # The brand named most in the gap's questions; "" for a tone gap.
     leader: str
     leader_answers: int
-    # The leader and the next listed competitor, by answers naming them.
+    # Tone gaps: answers naming the brand that are negative.
+    negative_answers: int = 0
+    # The leader and the next brand, by answers naming them in the gap's questions.
     competitors: list[NamedCount]
     evidence: GapEvidence | None
     # The questions the AEO page should cover, in prompt order.
@@ -758,7 +778,7 @@ class ActionsBrief(CamelModel):
     assumed_rank: int
     assumed_sentiment: Sentiment
     gaps: list[Gap]
-    # Personas where no listed competitor is named more often than the brand.
+    # Personas where the brand is named and loses none of the questions.
     strongest: list[str]
     actions: list[ActionItem]
     media: MediaPlan

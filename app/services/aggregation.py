@@ -87,6 +87,9 @@ def build_overview(results: dict[str, PersonaResult], visibility_score: int) -> 
         total=total,
         mention_rate=round(mention_rate, 3),
         avg_sentiment=avg_sentiment,
+        positive=sentiment_counts[Sentiment.positive],
+        neutral=sentiment_counts[Sentiment.neutral],
+        negative=sentiment_counts[Sentiment.negative],
         top_competitor=None,  # filled in by build_products, which knows the competitor set
         failed_prompts=_failed_prompts(results),
     )

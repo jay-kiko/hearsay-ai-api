@@ -133,7 +133,9 @@ def report(path: str) -> None:
               f"not programmatic={media['notProgrammatic']} unchecked={media['unchecked']}")
         print(f"    verdict: {brief['verdict']}")
         for g in gaps:
-            print(f"    {g['id']} {g['persona']} | leader {g['leader']} {g['leaderAnswers']}/{g['answers']}, "
+            print(f"    {g['id']} [{g.get('kind', 'named_instead')}] {g['persona']} | "
+                  f"negative {g.get('negativeAnswers', 0)}/{g['answers']} | "
+                  f"leader {g['leader'] or '-'} {g['leaderAnswers']}/{g['answers']}, "
                   f"you {g['brandAnswers']} | worth +{g['worthLow']}..+{g['worthHigh']} | "
                   f"targets={[t['domain'] for t in g['targets']]} | evidence={'yes' if g['evidence'] else 'no'}")
             print(f"       label: {g['label']}   statement: {g['statement']}")

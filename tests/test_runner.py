@@ -143,7 +143,7 @@ async def test_a_grounding_error_still_delivers_the_persona_results(monkeypatch,
 
     async def insights(**_):
         from app.models import CompetitorDiagnosis
-        return CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], None
+        return CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=["a gap the model made up"]), [], None
 
     monkeypatch.setattr(runner, "run_persona", ok_persona)
     monkeypatch.setattr(runner, "run_grounding", broken_grounding)
@@ -155,6 +155,9 @@ async def test_a_grounding_error_still_delivers_the_persona_results(monkeypatch,
     assert done.status.value == "complete"
     assert done.result.sources.coverage_note.startswith("Sources couldn't be researched")
     assert store.finished == [job.job_id] and not store.refunded
+    # One list of gaps: the Competitors tab shows the Actions gaps (none here),
+    # never a list the insights model wrote on its own.
+    assert done.result.competitor_diagnosis.gaps == []
     # Actions still comes from the persona results alone.
     assert done.result.actions is not None and done.result.actions.score == done.result.overview.visibility_score
 

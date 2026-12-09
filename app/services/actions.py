@@ -58,39 +58,94 @@ def _answers(result: PersonaResult) -> list[tuple[str, AnswerSample]]:
 
 
 # ── Gap selection ────────────────────────────────────────────────────
+# Found per question, grouped per persona. Summed per persona, a brand that
+# leads a persona overall hid the questions it loses outright (Acrobat led
+# every persona but was in 0 of 6 answers on one-time editors under $50), and
+# only listed competitors could lead, so a brand losing to brands detect never
+# listed got no gap at all.
 
-def _persona_counts(result: PersonaResult, brand: str, competitors: list[Competitor]) -> tuple[int, int, list[NamedCount]]:
-    """(answers naming the brand, answers, listed competitors by answers naming them, most first)."""
-    answers = [a for _, a in _answers(result)]
+# A question's leader must be named in at least this many of its answers (3
+# by default), so one odd answer can't make a gap.
+MIN_LEAD_ANSWERS = 2
+MAX_TONE_GAPS = 2
+# A tone gap: at least this many negative answers, and at least this share of
+# the persona's answers that name the brand. One unlucky answer never is.
+TONE_MIN_NEGATIVE = 2
+TONE_MIN_SHARE = 1 / 3
+
+
+def _named_counts(answers: list[AnswerSample], brand: str) -> Counter:
+    """Answers naming each brand other than ours, listed or not (names holds
+    every brand an answer named, verified against its text)."""
+    return Counter(n for a in answers for n in set(a.names) if n != brand)
+
+
+def _top(counts: Counter, order: dict[str, int]) -> list[NamedCount]:
+    """Most-named first; on a tie, listed competitors in their order, then by name."""
+    return [NamedCount(name=n, answers=c) for n, c in
+            sorted(counts.items(), key=lambda kv: (-kv[1], order.get(kv[0], len(order)), kv[0]))]
+
+
+def _lost_question(answers: list[AnswerSample], brand: str, order: dict[str, int]) -> bool:
+    """Another brand is named in more of the question's answers than ours (in
+    at least MIN_LEAD_ANSWERS of them), or ours is in none of answers that
+    name some product. A question no answer names a product in measures nothing."""
+    ranked = _top(_named_counts(answers, brand), order)
+    if not ranked:
+        return False
     brand_n = sum(1 for a in answers if a.mentioned)
-    order = {c.name: i for i, c in enumerate(competitors)}
-    named = Counter(n for a in answers for n in set(a.names) if n in order)
-    ranked = sorted((NamedCount(name=c.name, answers=named[c.name]) for c in competitors),
-                    key=lambda x: (-x.answers, order[x.name]))
-    return brand_n, len(answers), ranked
+    lead = ranked[0].answers
+    return brand_n == 0 or (lead >= min(MIN_LEAD_ANSWERS, len(answers)) and lead > brand_n)
 
 
-def _evidence(result: PersonaResult, leader: str) -> GapEvidence | None:
+def _lost_questions(result: PersonaResult, brand: str, order: dict[str, int]) -> list[int]:
+    return [i for i, ex in enumerate(result.exchanges)
+            if _lost_question(aggregation.exchange_answers(ex), brand, order)]
+
+
+def _in(result: PersonaResult, indices: list[int]) -> list[tuple[str, AnswerSample]]:
+    return [(result.exchanges[i].prompt, a) for i in indices for a in aggregation.exchange_answers(result.exchanges[i])]
+
+
+def _evidence(answers: list[tuple[str, AnswerSample]], leader: str | None) -> GapEvidence | None:
     """The first answer, in prompt order, that names the leader and not the
-    brand. A real stored answer, quoted whole with its names marked."""
-    for prompt, answer in _answers(result):
-        if not answer.mentioned and leader in answer.names:
-            if answer.parts:
-                return GapEvidence(prompt=prompt, parts=answer.parts)
+    brand (for a tone gap, leader=None: the first negative one). A real stored
+    answer, quoted whole with its names marked."""
+    for prompt, answer in answers:
+        hit = (not answer.mentioned and leader in answer.names) if leader else \
+            (answer.mentioned and answer.sentiment == Sentiment.negative)
+        if hit and answer.parts:
+            return GapEvidence(prompt=prompt, parts=answer.parts)
     return None
 
 
-def _questions(result: PersonaResult, leader: str) -> list[GapQuestion]:
-    """The persona's questions with at least one answer naming the leader and
-    not the brand: what one page on the brand's site should cover."""
+def _question_counts(result: PersonaResult, indices: list[int], leader: str) -> list[GapQuestion]:
     out = []
-    for ex in result.exchanges:
+    for i in indices:
+        ex = result.exchanges[i]
         answers = aggregation.exchange_answers(ex)
-        if any(not a.mentioned and leader in a.names for a in answers):
-            out.append(GapQuestion(prompt=ex.prompt, answers=len(answers),
-                                   leader_answers=sum(1 for a in answers if leader in a.names),
-                                   brand_answers=sum(1 for a in answers if a.mentioned)))
+        out.append(GapQuestion(
+            prompt=ex.prompt, answers=len(answers),
+            leader_answers=sum(1 for a in answers if leader and leader in a.names),
+            brand_answers=sum(1 for a in answers if a.mentioned),
+            negative_answers=sum(1 for a in answers if a.mentioned and a.sentiment == Sentiment.negative),
+        ))
     return out
+
+
+def _negative_questions(result: PersonaResult) -> list[int]:
+    return [i for i, ex in enumerate(result.exchanges)
+            if any(a.mentioned and a.sentiment == Sentiment.negative for a in aggregation.exchange_answers(ex))]
+
+
+def _tone_counts(result: PersonaResult) -> tuple[int, int]:
+    """(answers naming the brand, the negative ones)."""
+    named = [a for _, a in _answers(result) if a.mentioned]
+    return len(named), sum(1 for a in named if a.sentiment == Sentiment.negative)
+
+
+def _is_tone_gap(named: int, negative: int) -> bool:
+    return negative >= TONE_MIN_NEGATIVE and negative >= named * TONE_MIN_SHARE
 
 
 def _targets(sources: Sources, persona_id: str, leader: str) -> list[GapTarget]:
@@ -119,18 +174,30 @@ def _reach(source) -> int:
     return len(source.persona_ids)
 
 
-def fallback_statement(persona: str, leader: str, leader_n: int, brand_n: int, total: int) -> str:
-    return f"Buyers like {persona} hear {leader} in {leader_n} of {total} answers, and you in {brand_n}."
+def fallback_statement(persona: str, leader: str, leader_n: int, brand_n: int, total: int, questions: int = 0) -> str:
+    where = f"on {questions} of their questions" if questions else ""
+    return f"Buyers like {persona} hear {leader} in {leader_n} of {total} answers {where}, and you in {brand_n}.".replace("  ", " ").replace(" ,", ",")
+
+
+def fallback_tone_statement(persona: str, negative: int, named: int) -> str:
+    return f"{negative} of the {named} answers to {persona} that name you describe you negatively."
 
 
 def fallback_verdict(gaps: list[Gap], strongest: list[str], titles: dict[str, str], score: int,
                      projected_low: int, projected_high: int) -> str:
     lead = f"You lead with {_and([titles.get(p, p) for p in strongest])}. " if strongest else ""
     if not gaps:
-        return lead + "No listed competitor is named more often than you with any persona."
+        return lead + "No brand beats you on any question, and no persona hears you described negatively."
+    lost = [g.persona for g in gaps if g.kind == "named_instead"]
+    tone = [g.persona for g in gaps if g.kind == "tone"]
+    parts = []
+    if lost:
+        parts.append(f"Another brand is named instead of you on some of {_and(lost)}'s questions.")
+    if tone:
+        parts.append(f"Answers to {_and(tone)} often describe you negatively.")
     closing = "this gap" if len(gaps) == 1 else f"these {len(gaps)} gaps"
-    return (lead + f"A competitor is named more often than you with {_and([g.persona for g in gaps])}. "
-            f"Closing {closing} is worth {projected_low - score} to {projected_high - score} points of Visibility.")
+    return (lead + " ".join(parts) +
+            f" Closing {closing} is worth {projected_low - score} to {projected_high - score} points of Visibility.")
 
 
 def _and(items: list[str]) -> str:
@@ -159,17 +226,41 @@ def _with_brand(answer: AnswerSample, brand: str, rank: int, sentiment: Sentimen
     })
 
 
+def _copied(result: PersonaResult):
+    return [ex.model_copy(update={"samples": list(aggregation.exchange_answers(ex))}) for ex in result.exchanges]
+
+
 def _closed(results: dict[str, PersonaResult], persona_id: str, leader: str, share: float, *,
-            brand: str, rank: int, sentiment: Sentiment) -> dict[str, PersonaResult]:
-    """`results` with the brand named in `share` of the persona's answers that
-    miss it: the ones naming the leader first, in prompt order."""
+            brand: str, rank: int, sentiment: Sentiment, questions: list[int] | None = None) -> dict[str, PersonaResult]:
+    """`results` with the brand named in `share` of the answers that miss it,
+    in the given questions of the persona (all of them by default): the ones
+    naming the leader first, in prompt order."""
     result = results[persona_id]
-    exchanges = [ex.model_copy(update={"samples": list(aggregation.exchange_answers(ex))})
-                 for ex in result.exchanges]
-    missing = [(i, j) for i, ex in enumerate(exchanges) for j, a in enumerate(ex.samples) if not a.mentioned]
+    exchanges = _copied(result)
+    wanted = set(range(len(exchanges)) if questions is None else questions)
+    missing = [(i, j) for i, ex in enumerate(exchanges) if i in wanted
+               for j, a in enumerate(ex.samples) if not a.mentioned]
     missing.sort(key=lambda ij: leader not in exchanges[ij[0]].samples[ij[1]].names)
     for i, j in missing[:math.ceil(len(missing) * share)]:
         exchanges[i].samples[j] = _with_brand(exchanges[i].samples[j], brand, rank, sentiment)
+    return {**results, persona_id: result.model_copy(update={"exchanges": exchanges})}
+
+
+def _gap_leader(result: PersonaResult, indices: list[int], brand: str, order: dict[str, int]) -> NamedCount:
+    """The brand named in the most answers across the persona's lost questions."""
+    return _top(_named_counts([a for _, a in _in(result, indices)], brand), order)[0]
+
+
+def _toned(results: dict[str, PersonaResult], persona_id: str, sentiment: Sentiment) -> dict[str, PersonaResult]:
+    """`results` with the persona's negative answers about the brand given
+    `sentiment` instead, at the same position."""
+    result = results[persona_id]
+    exchanges = _copied(result)
+    for ex in exchanges:
+        for j, a in enumerate(ex.samples):
+            if a.mentioned and a.sentiment == Sentiment.negative:
+                ex.samples[j] = a.model_copy(update={
+                    "sentiment": sentiment, "vis": compute_visibility_score(True, a.rank, sentiment)})
     return {**results, persona_id: result.model_copy(update={"exchanges": exchanges})}
 
 
@@ -239,8 +330,13 @@ def _plan(gaps: list[Gap], media: MediaPlan) -> list[ActionItem]:
     pages: dict[str, ActionItem] = {}
     for gap in gaps:
         if n := len(gap.questions):
-            title = (f"Publish a page on: {gap.page_topic}" if gap.page_topic
-                     else f"Publish a page covering the {n} question{'s' if n != 1 else ''} {gap.leader} wins")
+            if gap.page_topic:
+                title = f"Publish a page on: {gap.page_topic}"
+            elif gap.kind == "tone":
+                title = (f"Publish a page answering what {gap.negative_answers} negative "
+                         f"answer{'s' if gap.negative_answers != 1 else ''} say about you")
+            else:
+                title = f"Publish a page covering the {n} question{'s' if n != 1 else ''} {gap.leader} wins"
             actions.append(ActionItem(id=f"{gap.id}-aeo", channel="AEO", gap_id=gap.id, gap_ids=[gap.id], title=title))
         for target in gap.targets:
             if item := pages.get(target.url):
@@ -271,41 +367,79 @@ def build_actions(
     titles = {p.id: p.title for p in personas}
     today = _score(results, brand, competitors, sources)
 
-    candidates = []
+    order = {c.name: i for i, c in enumerate(competitors)}
+    rank, sentiment = _assumed_placement(results)
+
+    lost: list[tuple[str, list[int]]] = []
+    tone: list[tuple[int, int, str]] = []
     strongest = []
     for pid, result in results.items():
-        brand_n, total, ranked = _persona_counts(result, brand, competitors)
-        if not total:
+        if not _answers(result):
             continue
-        lead = ranked[0] if ranked else None
-        if lead and lead.answers > brand_n:
-            candidates.append((lead.answers - brand_n, -brand_n, pid, brand_n, total, ranked))
-        elif brand_n:
+        if indices := _lost_questions(result, brand, order):
+            lost.append((pid, indices))
+        elif any(a.mentioned for _, a in _answers(result)):
             strongest.append(pid)
-    # Biggest lead over the brand first; on a tie, where the brand is named least.
-    candidates.sort(key=lambda c: (-c[0], c[1], list(results).index(c[2])))
+        named, negative = _tone_counts(result)
+        if _is_tone_gap(named, negative):
+            tone.append((negative, named, pid))
 
-    rank, sentiment = _assumed_placement(results)
+    # Worth the most first, each on its own (no other gap closed); on a tie,
+    # the persona with more questions lost. Then cumulative, in that order.
+    def alone(pid: str, indices: list[int]) -> int:
+        leader = _gap_leader(results[pid], indices, brand, order).name
+        closed = _closed(results, pid, leader, 1.0, brand=brand, rank=rank, sentiment=sentiment, questions=indices)
+        return _score(closed, brand, competitors, sources)
+    position = {pid: i for i, pid in enumerate(results)}
+    lost.sort(key=lambda c: (-alone(*c), -len(c[1]), position[c[0]]))
+    tone.sort(key=lambda c: (-c[0], -c[0] / c[1], position[c[2]]))
+
     gaps: list[Gap] = []
     low_results, high_results = results, results
     low_prev = high_prev = today
-    for n, (_, _, pid, brand_n, total, ranked) in enumerate(candidates[:MAX_GAPS], 1):
-        leader = ranked[0]
+
+    def step() -> tuple[int, int]:
+        return _score(low_results, brand, competitors, sources), _score(high_results, brand, competitors, sources)
+
+    for pid, indices in lost[:MAX_GAPS]:
+        result, title = results[pid], titles.get(pid, pid)
+        answers = _in(result, indices)
+        leader = _gap_leader(result, indices, brand, order)
+        brand_n = sum(1 for _, a in answers if a.mentioned)
         # Cumulative in gap order, so each gap's worth is its step on the way
         # to the projected range and the steps add up to it exactly.
-        low_results = _closed(low_results, pid, leader.name, 0.5, brand=brand, rank=rank, sentiment=sentiment)
-        high_results = _closed(high_results, pid, leader.name, 1.0, brand=brand, rank=rank, sentiment=sentiment)
-        low, high = _score(low_results, brand, competitors, sources), _score(high_results, brand, competitors, sources)
-        title = titles.get(pid, pid)
+        low_results = _closed(low_results, pid, leader.name, 0.5, brand=brand, rank=rank, sentiment=sentiment,
+                              questions=indices)
+        high_results = _closed(high_results, pid, leader.name, 1.0, brand=brand, rank=rank, sentiment=sentiment,
+                               questions=indices)
+        low, high = step()
         gaps.append(Gap(
-            id=f"g{n}", persona_id=pid, persona=title, label=title,
-            statement=fallback_statement(title, leader.name, leader.answers, brand_n, total),
-            answers=total, brand_answers=brand_n, leader=leader.name, leader_answers=leader.answers,
-            competitors=ranked[:_BAR_COMPETITORS],
-            evidence=_evidence(results[pid], leader.name),
-            questions=_questions(results[pid], leader.name),
+            id=f"g{len(gaps) + 1}", kind="named_instead", persona_id=pid, persona=title, label=title,
+            statement=fallback_statement(title, leader.name, leader.answers, brand_n, len(answers), len(indices)),
+            answers=len(answers), brand_answers=brand_n, leader=leader.name, leader_answers=leader.answers,
+            competitors=_top(_named_counts([a for _, a in answers], brand), order)[:_BAR_COMPETITORS],
+            evidence=_evidence(answers, leader.name),
+            questions=_question_counts(result, indices, leader.name),
             targets=_targets(sources, pid, leader.name),
             worth_low=low - low_prev, worth_high=high - high_prev,
+        ))
+        low_prev, high_prev = low, high
+
+    # Tone gaps are listed on their own: Sentiment is 10% of the score (at
+    # Presence's strength), so ranked by points they'd never make the top
+    # three, yet answers running a brand down are what a client must hear.
+    for negative, named, pid in tone[:MAX_TONE_GAPS]:
+        result, title = results[pid], titles.get(pid, pid)
+        low_results = _toned(low_results, pid, Sentiment.neutral)
+        high_results = _toned(high_results, pid, Sentiment.positive)
+        low, high = step()
+        gaps.append(Gap(
+            id=f"g{len(gaps) + 1}", kind="tone", persona_id=pid, persona=title, label=title,
+            statement=fallback_tone_statement(title, negative, named),
+            answers=named, brand_answers=named, leader="", leader_answers=0, negative_answers=negative,
+            competitors=[], evidence=_evidence(_answers(result), None),
+            questions=_question_counts(result, _negative_questions(result), ""),
+            targets=[], worth_low=low - low_prev, worth_high=high - high_prev,
         ))
         low_prev, high_prev = low, high
 
@@ -340,9 +474,37 @@ def _text(answer: AnswerSample) -> str:
     return "".join(p.text for p in answer.parts)
 
 
-def _leader_answers(result: PersonaResult, leader: str) -> list[str]:
-    """Texts of the persona's answers that name the leader and not the brand."""
-    return [t for _, a in _answers(result) if not a.mentioned and leader in a.names and (t := _text(a))]
+def _gap_answers(result: PersonaResult, gap: Gap) -> list[AnswerSample]:
+    """The answers to the gap's questions."""
+    prompts = {q.prompt for q in gap.questions}
+    return [a for prompt, a in _answers(result) if prompt in prompts]
+
+
+def _quoted_answers(result: PersonaResult, gap: Gap) -> list[str]:
+    """Texts the gap's wording may quote: answers to its questions naming the
+    leader and not the brand, or for a tone gap, the negative ones."""
+    if gap.kind == "tone":
+        hits = [a for a in _gap_answers(result, gap) if a.mentioned and a.sentiment == Sentiment.negative]
+    else:
+        hits = [a for a in _gap_answers(result, gap) if not a.mentioned and gap.leader in a.names]
+    return [t for a in hits if (t := _text(a))]
+
+
+def _gap_input(g: Gap, result: PersonaResult) -> dict:
+    quoted = _quoted_answers(result, g)[:_EVIDENCE_ANSWERS]
+    if g.kind == "tone":
+        return {"id": g.id, "kind": "tone", "persona": g.persona,
+                "negativeAnswersAboutYou": f"{g.negative_answers} of {g.answers} answers naming you",
+                "worthIfFixed": f"{g.worth_low} to {g.worth_high} points",
+                "questionsWithNegativeAnswers": [q.prompt for q in g.questions],
+                "negativeAnswers": quoted}
+    return {"id": g.id, "kind": "named_instead", "persona": g.persona, "leader": g.leader,
+            "questionsLost": len(g.questions),
+            "answersNamingLeader": f"{g.leader_answers} of {g.answers}",
+            "answersNamingYou": f"{g.brand_answers} of {g.answers}",
+            "worthIfClosed": f"{g.worth_low} to {g.worth_high} points",
+            "questionsLeaderWins": [q.prompt for q in g.questions],
+            "answersNamingLeaderNotYou": quoted}
 
 
 def generation_input(brief: ActionsBrief, results: dict[str, PersonaResult], personas: list[PersonaIn]) -> dict:
@@ -353,19 +515,23 @@ def generation_input(brief: ActionsBrief, results: dict[str, PersonaResult], per
         "visibilityToday": brief.score,
         "projectedIfGapsClose": f"{brief.projected_low} to {brief.projected_high}",
         "personasYouLead": [titles.get(p, p) for p in brief.strongest],
-        "gaps": [
-            {"id": g.id, "persona": g.persona, "leader": g.leader,
-             "answersNamingLeader": f"{g.leader_answers} of {g.answers}",
-             "answersNamingYou": f"{g.brand_answers} of {g.answers}",
-             "worthIfClosed": f"{g.worth_low} to {g.worth_high} points",
-             "questionsLeaderWins": [q.prompt for q in g.questions],
-             "answersNamingLeaderNotYou": _leader_answers(results[g.persona_id], g.leader)[:_EVIDENCE_ANSWERS]}
-            for g in brief.gaps
-        ],
+        "gaps": [_gap_input(g, results[g.persona_id]) for g in brief.gaps],
     }
     if brief.media.available:
         out["topicPersonas"] = [{"id": p.id, "persona": p.title} for p in personas if p.id in results]
     return out
+
+
+def diagnosis_gaps(brief: ActionsBrief) -> list[str]:
+    """The Competitors tab's "biggest visibility gaps": the Actions gaps, one
+    line each, so both tabs show one list with the same counts."""
+    lines = []
+    for g in brief.gaps:
+        if g.kind == "tone":
+            lines.append(f"{g.label}: {g.negative_answers} of {g.answers} answers naming you are negative")
+        else:
+            lines.append(f"{g.label}: {g.leader} in {g.leader_answers} of {g.answers} answers, you in {g.brand_answers}")
+    return lines
 
 
 def _words(text: str) -> int:
@@ -407,7 +573,8 @@ def _checked_statement(text: object, gap: Gap, allowed_names: set[str], names: _
     text = _plain(text, STATEMENT_MAX_WORDS)
     if text is None:
         return None
-    allowed_numbers = {gap.answers, gap.brand_answers, gap.leader_answers, *(c.answers for c in gap.competitors)}
+    allowed_numbers = {gap.answers, gap.brand_answers, gap.leader_answers, gap.negative_answers, len(gap.questions),
+                       *(c.answers for c in gap.competitors)}
     if not _numbers(text) <= allowed_numbers:
         return None
     # Any brand it names must be one these answers name (or the brand itself).
@@ -418,7 +585,9 @@ def _checked_statement(text: object, gap: Gap, allowed_names: set[str], names: _
 
 def _checked_phrases(raw: object, leader_texts: list[str], leader: str, names: _Names) -> list[str]:
     """Phrases kept only if found word for word in an answer naming the leader,
-    in the same sentence as the leader's name, and naming no brand themselves."""
+    in the same sentence as the leader's name, and naming no brand themselves.
+    For a tone gap (leader ""), in a negative answer, in a sentence naming the
+    brand: what the answers criticise it for."""
     kept: list[str] = []
     for phrase in raw if isinstance(raw, list) else []:
         phrase = _plain(phrase, PHRASE_MAX_WORDS)
@@ -431,7 +600,7 @@ def _checked_phrases(raw: object, leader_texts: list[str], leader: str, names: _
             if at < 0:
                 continue
             sentence = sentence_around(flat, at, at + len(needle))
-            if any(m.name == leader for m in names.mentions(sentence)):
+            if any((m.name == leader) if leader else (m.kind == "brand") for m in names.mentions(sentence)):
                 # Quoted as the answer wrote it.
                 kept.append(flat[at:at + len(needle)])
                 break
@@ -466,11 +635,13 @@ def _checked_page_topic(text: object, gap: Gap, names: _Names) -> str | None:
 
 def _checked_verdict(text: object, brief: ActionsBrief) -> str | None:
     text = _plain(text, VERDICT_MAX_WORDS)
-    if text is None:
+    # With no gaps there's nothing to word: live, "closing them holds at 77 to 77".
+    if text is None or not brief.gaps:
         return None
     allowed = {brief.score, brief.projected_low, brief.projected_high,
                brief.projected_low - brief.score, brief.projected_high - brief.score,
-               *(n for g in brief.gaps for n in (g.answers, g.brand_answers, g.leader_answers))}
+               *(n for g in brief.gaps for n in (g.answers, g.brand_answers, g.leader_answers, g.negative_answers,
+                                                  len(g.questions)))}
     return text if _numbers(text) <= allowed else None
 
 
@@ -488,12 +659,17 @@ def apply_generated(
     their fallback. Never raises on a malformed reply."""
     if not isinstance(generated, dict):
         return brief
-    names = _Names(brand, competitors, brand_match_names, context)
+    # Brands the answers named that aren't listed lead gaps too, so the checks
+    # screen and match them like listed ones.
+    listed = {c.name for c in competitors} | {brand}
+    unlisted = sorted({n for r in results.values() for _, a in _answers(r) for n in a.names} - listed)
+    names = _Names(brand, [*competitors, *(Competitor(name=n, match_names=[]) for n in unlisted)],
+                   brand_match_names, context)
     by_id = {e.get("id"): e for e in generated.get("gaps") or [] if isinstance(e, dict)}
     gaps = []
     for gap in brief.gaps:
         entry = by_id.get(gap.id) or {}
-        leader_texts = _leader_answers(results[gap.persona_id], gap.leader)
+        leader_texts = _quoted_answers(results[gap.persona_id], gap)
         persona_names = {n for _, a in _answers(results[gap.persona_id]) for n in a.names}
         statement = _checked_statement(entry.get("statement"), gap, persona_names, names)
         label = _plain(entry.get("label"), LABEL_MAX_WORDS)

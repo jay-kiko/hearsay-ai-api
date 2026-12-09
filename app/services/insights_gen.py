@@ -99,16 +99,23 @@ _ACTIONS_PROPERTY = {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
-                    "label": {"type": "string", "description": "What this buyer is after, at most 3 words, e.g. 'Couples' evenings'. No brand names."},
+                    "label": {"type": "string", "description": (
+                        "At most 3 words. For kind named_instead, what this buyer is after, e.g. 'Couples' "
+                        "evenings'; for kind tone, what the answers hold against the brand, e.g. 'Student "
+                        "pricing'. No brand names.")},
                     "statement": {"type": "string", "description": (
-                        "At most 30 words. Who this buyer is sent to and what those answers reward, from the "
-                        "answers given. Only numbers given for this gap. No advice.")},
+                        "At most 30 words. For kind named_instead: who this buyer is sent to on these questions "
+                        "and what those answers reward. For kind tone: what the negative answers say about the "
+                        "brand, e.g. 'AI calls you overpriced for students'. From the answers given, only numbers "
+                        "given for this gap. No advice.")},
                     "credited": {"type": "array", "items": {"type": "string"}, "description": (
-                        "Up to 3 phrases, at most 6 words each, copied exactly from the answers given, that the "
-                        "leader is praised for in the same sentence. No brand names in the phrase.")},
+                        "Up to 3 phrases, at most 6 words each, copied exactly from the answers given. For kind "
+                        "named_instead, what the leader is praised for in the same sentence; for kind tone, what "
+                        "the brand is criticised for in a sentence naming it. No brand names in the phrase.")},
                     "pageTopic": {"type": "string", "description": (
                         "At most 10 words. The subject of one page on the brand's own site that would answer "
-                        "every question in questionsLeaderWins, e.g. 'Running payroll for a first "
+                        "every question in questionsLeaderWins (for kind tone, the criticism in negativeAnswers), "
+                        "e.g. 'Running payroll for a first "
                         "hire'. A subject in the buyers' own terms, not a question, headline or promise. "
                         "No brand names, no numbers.")},
                 },
@@ -137,10 +144,14 @@ _ACTIONS_PROPERTY = {
 
 
 def _schema(with_actions: bool) -> dict:
+    """With an Actions brief, its gaps are the only gaps (actions.Gap): the
+    model words them and writes no list of its own, which disagreed with them
+    (it listed question-level losses Actions summed away)."""
     if not with_actions:
         return _INPUT_SCHEMA
-    return {**_INPUT_SCHEMA, "properties": {**_INPUT_SCHEMA["properties"], "actions": _ACTIONS_PROPERTY},
-            "required": [*_INPUT_SCHEMA["required"], "actions"]}
+    properties = {k: v for k, v in _INPUT_SCHEMA["properties"].items() if k != "gaps"}
+    return {**_INPUT_SCHEMA, "properties": {**properties, "actions": _ACTIONS_PROPERTY},
+            "required": [*(r for r in _INPUT_SCHEMA["required"] if r != "gaps"), "actions"]}
 
 _SYSTEM = (
     "You are a competitive-intelligence analyst reviewing the completed results of an AI-visibility study: "
