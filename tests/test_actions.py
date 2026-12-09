@@ -128,12 +128,20 @@ def test_old_results_without_samples_still_work():
     assert brief.gaps[0].leader == "Rival" and brief.gaps[0].evidence.parts[0].text == "Rival"
 
 
-def _source(domain, persona_ids, *, gap="competitor-owned", rivals=("Rival",), origin="independent"):
+def _source(domain, persona_ids, *, gap="competitor-owned", rivals=("Rival", "Other"), origin="independent"):
     return SourceIntel(domain=domain, url=f"https://{domain}/page", title=f"{domain} guide", category="PUBLISHER",
                        influence="", cited=1, keywords=[], personas=[], persona_ids=list(persona_ids),
                        competitors=list(rivals), visibility="Not visible" if gap else "Visible",
                        competitor_mentions={r: 2 for r in rivals},
                        competitor_evidence={r: f"{r} is great on {domain}" for r in rivals}, gap=gap, origin=origin)
+
+
+def test_a_page_naming_only_the_leader_is_no_target():
+    # Live: "Best iPad screen protector for drawing on <app>" named only the leader.
+    sources = Sources(citations=[], publishers=[], communities=[], source_intel=[
+        _source("protector.example", ["p2"], rivals=("Rival",)), _source("compare.example", ["p2"])])
+    assert [t.domain for g in build(RESULTS, sources=sources).gaps for t in g.targets
+            if g.leader == "Rival"] == ["compare.example"]
 
 
 def test_targets_name_the_leader_not_the_brand_own_persona_first():

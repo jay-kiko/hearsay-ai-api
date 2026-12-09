@@ -41,6 +41,8 @@ from app.services.scoring import BrandContext, compute_visibility_score, find_me
 
 MAX_GAPS = 3
 MAX_TARGETS_PER_GAP = 3
+# Listed competitors a GEO target must name, the leader included (_targets).
+MIN_TARGET_COMPETITORS = 2
 # Bars beside the brand's own: the leader and the next competitor.
 _BAR_COMPETITORS = 2
 # Where the brand is assumed to land in an answer it is added to, when it was
@@ -92,9 +94,15 @@ def _questions(result: PersonaResult, leader: str) -> list[GapQuestion]:
 
 
 def _targets(sources: Sources, persona_id: str, leader: str) -> list[GapTarget]:
-    """Pages that name the leader and not the brand: the persona's own search
-    first, then any other buyer question's, each by how many questions found it."""
-    pages = [s for s in sources.source_intel if s.gap == "competitor-owned" and leader in s.competitor_mentions]
+    """Pages that name the leader and not the brand, and at least one other
+    listed competitor: the persona's own search first, then any other buyer
+    question's, each by how many questions found it.
+
+    A page naming only the leader is about it, or mentions it in passing (a
+    screen-protector guide "for drawing on <app>" was a target live); one
+    comparing several is where the brand could be added. It stays a source."""
+    pages = [s for s in sources.source_intel if s.gap == "competitor-owned" and s.competitor_mentions.get(leader)
+             and sum(1 for n in s.competitor_mentions.values() if n) >= MIN_TARGET_COMPETITORS]
     pages.sort(key=lambda s: (persona_id not in s.persona_ids, -_reach(s), s.domain))
     return [
         GapTarget(domain=s.domain, url=s.url, link=s.link or s.url, title=s.title,

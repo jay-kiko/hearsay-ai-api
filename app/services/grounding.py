@@ -75,23 +75,25 @@ def search_query(question: str, market: str | None) -> str:
     return f"{base}{joiner}{parts[-1]}"
 
 
-_FILTER_TOOL_NAME = "filter_relevant_domains"
+_FILTER_TOOL_NAME = "filter_relevant_pages"
 _FILTER_INPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "relevantDomains": {
+        "relevantPages": {
             "type": "array",
-            "items": {"type": "string"},
+            "items": {"type": "integer"},
             # No product names here: the filter never sees a brand (invariant 7).
             # Confirmed live: a "why <editor> may be crashing, and how to fix
-            # it" article was shown as a source.
+            # it" article was shown as a source, and so was a "best iPad screen
+            # protector for drawing" guide in a drawing-app run.
             "description": (
-                "The domains from the candidate list whose page helps a buyer choose between options. Never a "
-                "tutorial, troubleshooting or support page for one product."
+                "The numbers of the pages that help a buyer choose between products in this category. Never a "
+                "tutorial, troubleshooting or support page for one product, and never a page about a different "
+                "kind of product, such as an accessory or hardware these buyers use."
             ),
         }
     },
-    "required": ["relevantDomains"],
+    "required": ["relevantPages"],
 }
 
 _COMMUNITY_DOMAINS = (
@@ -179,6 +181,18 @@ def _field(item, key: str):
     return getattr(item, key, None)
 
 
+def _page_key(url: str) -> str:
+    """One page however a search wrote its URL: host, path, no query,
+    fragment or trailing slash."""
+    host = sq.host_of(url)
+    path = re.sub(r"[?#].*$", "", re.sub(r"^[a-z]+://[^/]+", "", url.strip(), flags=re.IGNORECASE)).rstrip("/")
+    return f"{host}{path.lower()}" if host else ""
+
+
+def _pages(hits: list[dict]) -> set[str]:
+    return {k for h in hits if (k := _page_key(h.get("url", "")))}
+
+
 async def _filter_relevant(
     raw_citations: list[dict],
     *,
@@ -188,20 +202,22 @@ async def _filter_relevant(
     api_key: str,
     model: str,
 ) -> list[dict]:
-    """Drops off-topic hits (navigation pages, other industries). Judged only on
-    relevance to the buyer questions — the brand and competitor names are
-    deliberately not given, so this step can't favour pages about them. Fails
-    open (keeps everything) on any error rather than empty real results."""
+    """Drops off-topic pages (navigation, other industries, other kinds of
+    product). Judged per page, never per domain: judged on one title, a
+    domain's other pages rode along unjudged. Judged only on relevance to the
+    buyer questions; the brand and competitor names are deliberately not
+    given, so this step can't favour pages about them. Fails open (keeps
+    everything) on any error rather than empty real results."""
     if not raw_citations:
         return raw_citations
 
-    domains: dict[str, str] = {}
+    pages: dict[str, str] = {}
     for item in raw_citations:
-        domain = sq.host_of(item.get("url", ""))
-        if domain:
-            domains.setdefault(domain, item.get("title", domain))
-    if not domains:
+        if key := _page_key(item.get("url", "")):
+            pages.setdefault(key, f"{item.get('title') or key} ({item.get('url', '').strip()})")
+    if not pages:
         return raw_citations
+    keys = list(pages)
 
     try:
         result = await call_structured(
@@ -209,33 +225,44 @@ async def _filter_relevant(
             model=model,
             system=(
                 "These pages came back for buyer questions in a product category. Keep a page only if it helps "
-                "someone choose between options: reviews, comparisons, 'best of' lists, buying guides, editorial "
-                "on which to pick, and forum discussions about what to buy. Drop pages for people who already use "
+                "someone choose between products in this category: reviews, comparisons, 'best of' lists, buying "
+                "guides, editorial on which to pick, and forum discussions about what to buy. The page itself must "
+                "be about products in this category: drop guides to a different kind of product, such as "
+                "accessories, hardware, add-ons or services these buyers also use, even when a question touches "
+                "on it. Drop pages for people who already use "
                 "one product (tutorials, troubleshooting, how-to and support pages, documentation, release notes), "
                 "and pages that are off-topic, navigation or login pages, or about a different industry. When a "
                 "market is given, also drop pages written for buyers in a different "
                 "country (another country's prices, stores, tax rules or regulations), and keep pages that apply "
-                "anywhere, such as international reviews and global forums. Judge only relevance to the "
+                "anywhere, such as international reviews and global forums. Judge each page on its own title and "
+                "address, not its site. Judge only relevance to the "
                 "category, market and questions. Do not consider which brands or companies a page mentions."
             ),
             user=(
                 f"Category: {industry}\nMarket: {market or 'n/a'}\n\nQuestions:\n"
                 + "\n".join(f"- {q}" for q in questions)
-                + "\n\nPages (domain: title):\n"
-                + "\n".join(f"- {d}: {t}" for d, t in domains.items())
+                + "\n\nPages (number. title (address)):\n"
+                + "\n".join(f"{i}. {pages[k]}" for i, k in enumerate(keys, 1))
             ),
             tool_name=_FILTER_TOOL_NAME,
-            tool_description="Return the domains that are relevant to the buyer questions.",
+            tool_description="Return the numbers of the pages that are relevant to the buyer questions.",
             input_schema=_FILTER_INPUT_SCHEMA,
         )
     except Exception:
         logger.exception("relevance filter failed, keeping all citations unfiltered")
         return raw_citations
 
-    keep = {_norm_domain(d) for d in result.get("relevantDomains", [])} - {""}
+    keep = set()
+    for n in result.get("relevantPages") or []:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= len(keys):
+            keep.add(keys[n - 1])
     if not keep:
         return raw_citations  # nothing usable came back — fail open, not empty
-    return [item for item in raw_citations if sq.host_of(item.get("url", "")) in keep]
+    return [item for item in raw_citations if _page_key(item.get("url", "")) in keep]
 
 
 @dataclass
@@ -945,7 +972,7 @@ async def _top_up(hits, asked, responses, screened, search, *, personas, prompts
     """One more question per persona, searched once, when the first round left
     fewer than _TARGET_DOMAINS usable sites. Screening reruns over every search
     (deterministic, and attribution needs the whole list); the relevance filter
-    judges only sites it hasn't seen, so a site it dropped stays dropped and one
+    judges only pages it hasn't seen, so a page it dropped stays dropped and one
     it kept stays kept. A failed top-up keeps the first round's results."""
     extra = _questions_to_search(personas, prompts, per_persona=1, start=_SEARCHES_PER_PERSONA)
     first = screened(responses, asked)
@@ -958,12 +985,12 @@ async def _top_up(hits, asked, responses, screened, search, *, personas, prompts
         return (hits, *first[1:], asked)
     asked = [*asked, *extra]
     all_hits, query_log, queries, errored = screened([*responses, *more], asked)
-    judged, kept = _domains(first[0]), _domains(hits)
-    unseen = [h for h in all_hits if sq.host_of(h.get("url", "")) not in judged]
-    newly_kept = _domains(await _filter_relevant(
+    judged, kept = _pages(first[0]), _pages(hits)
+    unseen = [h for h in all_hits if _page_key(h.get("url", "")) not in judged]
+    newly_kept = _pages(await _filter_relevant(
         unseen, industry=industry, market=market, questions=[a[1] for a in asked], api_key=api_key, model=model,
     ))
-    hits = [h for h in all_hits if sq.host_of(h.get("url", "")) in kept | newly_kept]
+    hits = [h for h in all_hits if _page_key(h.get("url", "")) in kept | newly_kept]
     logger.info("source top-up: %d more questions, %d -> %d sites", len(extra), len(kept), len(_domains(hits)))
     return hits, query_log, queries, errored, asked
 

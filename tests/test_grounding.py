@@ -98,6 +98,12 @@ async def test_the_sitelist_carries_each_sites_ads_txt(calls):
     assert sitelist and all(e.ads_txt == "sells" and e.sellers == ["Google"] for e in sitelist)
 
 
+def _filter_pages(user: str) -> dict[int, str]:
+    """{number: url} from the relevance filter's page list ("3. Title (url)")."""
+    import re as _re
+    return {int(m[1]): m[2] for m in _re.finditer(r"^(\d+)\. .*\((\S+)\)$", user, _re.MULTILINE)}
+
+
 @pytest.fixture
 def calls(monkeypatch):
     # The fake search answers per question (kids clubs vs couples), so these
@@ -116,7 +122,7 @@ def calls(monkeypatch):
         async def fake_structured(*, tool_name, user, system, **_):
             if tool_name == grounding._FILTER_TOOL_NAME:
                 seen["filter_user"], seen["filter_system"] = user, system
-                return {"relevantDomains": list(ORIGINS)}
+                return {"relevantPages": [n for n, u in _filter_pages(user).items() if sq.host_of(u) in ORIGINS]}
             if tool_name == grounding._PAGE_KIND_TOOL_NAME:
                 seen["page_kind_user"] = user
                 urls = [line[5:] for line in user.splitlines() if line.startswith("URL: ")]
@@ -204,9 +210,9 @@ async def test_one_failed_search_keeps_the_others_and_is_logged(calls, monkeypat
 
 async def test_relevance_filter_never_sees_brand_or_competitor_names(calls):
     await _run()
-    # Page titles may contain a brand (that's the page); the instructions and
-    # context we add must not.
-    context = calls["filter_user"].split("Pages (domain: title):")[0] + calls["filter_system"]
+    # Page titles and addresses may contain a brand (that's the page); the
+    # instructions and context we add must not.
+    context = calls["filter_user"].split("Pages (number. title (address)):")[0] + calls["filter_system"]
     for name in ("disney", "dcl", "royal caribbean"):
         assert name not in context.lower()
 
@@ -215,7 +221,7 @@ def test_the_relevance_filter_keeps_choosing_pages_and_drops_how_to_pages():
     # Confirmed live: a troubleshooting article for one editor was shown as a source.
     import json
     schema = json.dumps(grounding._FILTER_INPUT_SCHEMA).lower()
-    assert "troubleshooting" in schema and "choose between options" in schema
+    assert "troubleshooting" in schema and "choose between products" in schema and "accessory" in schema
     # The schema is sent to the model too: it names no product (invariant 7).
     for product in ("final cut", "premiere", "davinci", "disney"):
         assert product not in schema
@@ -308,7 +314,7 @@ async def test_source_authority_counts_only_pages_we_could_read():
 async def test_enrichment_failure_shows_no_sources_rather_than_unverified_ones(calls, monkeypatch):
     async def failing(*, tool_name, **_):
         if tool_name == grounding._FILTER_TOOL_NAME:
-            return {"relevantDomains": []}  # empty => filter fails open
+            return {"relevantPages": []}  # empty => filter fails open
         raise RuntimeError("enrichment down")
 
     monkeypatch.setattr(grounding, "call_structured", failing)
@@ -321,7 +327,7 @@ async def test_enrichment_failure_shows_no_sources_rather_than_unverified_ones(c
 async def test_model_returned_domains_are_normalised(calls, monkeypatch):
     async def www_everywhere(*, tool_name, user="", **_):
         if tool_name == grounding._FILTER_TOOL_NAME:
-            return {"relevantDomains": [f"www.{d}" for d in ORIGINS] + ["HTTPS://Reddit.com/r/x"]}
+            return {"relevantPages": [*_filter_pages(user), "2", None, 999]}  # strings and junk tolerated
         if tool_name == grounding._PAGE_KIND_TOOL_NAME:
             return {"pages": [{"url": line[5:], "kind": "article"} for line in user.splitlines() if line.startswith("URL: ")]}
         return {"sources": [{"domain": f"WWW.{d.upper()}", "type": "Blog", "keywords": [], "origin": o}
@@ -342,7 +348,7 @@ async def test_badge_is_measured_on_the_linked_page_not_a_dead_sibling(calls, mo
 
     async def structured(*, tool_name, **_):
         if tool_name == grounding._FILTER_TOOL_NAME:
-            return {"relevantDomains": ["blog.example"]}
+            return {"relevantPages": [1, 2]}
         return {"sources": [{"domain": "blog.example", "type": "Blog", "keywords": [], "origin": "independent"}]}
 
     async def pages(urls, **_):  # the page naming the brand is dead
@@ -438,9 +444,9 @@ async def _run_counted(monkeypatch, *, per_question=3, fail_top_up=False, drop=(
 
     async def fake_structured(*, tool_name, user, **_):
         if tool_name == grounding._FILTER_TOOL_NAME:
-            domains = [line[2:].split(":")[0] for line in user.splitlines() if line.startswith("- site")]
-            seen["filtered"].append(domains)
-            return {"relevantDomains": [d for d in domains if d not in drop]}
+            pages = _filter_pages(user)
+            seen["filtered"].append([sq.host_of(u) for u in pages.values()])
+            return {"relevantPages": [n for n, u in pages.items() if sq.host_of(u) not in drop]}
         domains = [line[2:].split(":")[0] for line in user.splitlines() if line.startswith("- site")]
         seen["enriched"] = domains
         return {"sources": [{"domain": d, "type": "Blog", "keywords": [], "origin": "independent"} for d in domains]}
@@ -673,3 +679,39 @@ async def test_singapore_sitelist_has_inventory_only_when_turned_on(calls, monke
     monkeypatch.setattr(settings, "sitelist_inventory", True)
     _, sitelist = await _run(market="Singapore")
     assert all(e.buyable and e.cpm_min == 1.0 for e in sitelist)
+
+
+async def test_the_relevance_filter_judges_each_page_not_its_domain(monkeypatch):
+    """Confirmed live: a drawing-app run showed "Best iPad Screen Protector for
+    Drawing" as a source. Judged per domain on one title, a site's other pages
+    rode along; each page is now judged and dropped on its own."""
+    seen = {}
+
+    async def response(**_):
+        return SimpleNamespace(content=[
+            _search("s1", PROMPTS["p1"][0]),
+            _results("s1", ("https://artblog.example/best-drawing-apps", "Best drawing apps compared"),
+                     ("https://artblog.example/best-drawing-apps/?utm=x#top", "Best drawing apps compared"),
+                     ("https://artblog.example/screen-protector", "Best iPad screen protector for drawing")),
+        ])
+
+    async def structured(*, tool_name, user="", **_):
+        if tool_name == grounding._FILTER_TOOL_NAME:
+            seen["pages"] = _filter_pages(user)
+            return {"relevantPages": [n for n, u in seen["pages"].items() if "protector" not in u]}
+        if tool_name == grounding._PAGE_KIND_TOOL_NAME:
+            return {"pages": [{"url": line[5:], "kind": "article"} for line in user.splitlines() if line.startswith("URL: ")]}
+        return {"sources": [{"domain": "artblog.example", "type": "Blog", "keywords": [], "origin": "independent"}]}
+
+    async def pages(urls, **_):
+        return {u: sq.PageCheck(alive=True, text="Royal Caribbean and others compared.") for u in urls}
+
+    monkeypatch.setattr(grounding, "call_web_search", response)
+    monkeypatch.setattr(grounding, "call_structured", structured)
+    monkeypatch.setattr(grounding.sq, "check_pages", pages)
+    sources, _ = await _run()
+    # One line per page (the tracking copy is the same page), each judged.
+    assert sorted(seen["pages"].values()) == ["https://artblog.example/best-drawing-apps",
+                                              "https://artblog.example/screen-protector"]
+    assert all("protector" not in s.url for s in sources.source_intel)
+    assert [s.url for s in sources.source_intel] == ["https://artblog.example/best-drawing-apps"]
