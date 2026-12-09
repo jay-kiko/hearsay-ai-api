@@ -501,7 +501,11 @@ def _reach_label(reach: int, questions: int) -> str:
 # Sites checked per run. Two buyer questions per persona usually surface 20
 # to 30 usable sites after filtering (one each gave 10 to 15); a run left
 # with fewer than the target searches one more question per persona, once,
-# and anything past the cap is dropped, most-surfaced kept.
+# and anything past the cap is dropped, most-surfaced kept. The cap counts
+# independent sites kept, not sites judged: booking and affiliate sites fill
+# much of a list, and judging only the first 30 dropped 7 unjudged travel
+# blogs in one Singapore run, so what the first call leaves unjudged (past
+# the cap or left out of its reply) is judged once more.
 _MAX_ENRICHED_DOMAINS = 30
 _TARGET_DOMAINS = 20
 _SEARCHES_PER_PERSONA = 2
@@ -999,15 +1003,24 @@ async def run_grounding(
     # under a 32k one, so the cap is about cost and the page reads it drives.
     domain_counts = {c.domain: c.count for c in classified.citations}
     top_domains = sorted(classified.domain_titles.items(), key=lambda kv: -domain_counts.get(kv[0], 0))
-    enrichment = await _enrich_sources(
-        domains={domain: (title, domain_counts.get(domain, 0)) for domain, title in top_domains[:_MAX_ENRICHED_DOMAINS]},
-        brand=brand,
-        competitors=competitors,
-        api_key=api_key,
-        # Standard tier: origin decides which sources a client sees, so this
-        # is judgement, not mechanical extraction.
-        model=settings.anthropic_model,
-    )
+    async def enrich(batch: list[tuple[str, str]]) -> dict[str, dict]:
+        return await _enrich_sources(
+            domains={domain: (title, domain_counts.get(domain, 0)) for domain, title in batch},
+            brand=brand,
+            competitors=competitors,
+            api_key=api_key,
+            # Standard tier: origin decides which sources a client sees, so
+            # this is judgement, not mechanical extraction. The second round
+            # runs only when the first left sites unjudged (~1-2 cents).
+            model=settings.anthropic_model,
+        )
+
+    enrichment = await enrich(top_domains[:_MAX_ENRICHED_DOMAINS])
+    unjudged = [(d, t) for d, t in top_domains if d not in enrichment][:_MAX_ENRICHED_DOMAINS]
+    # Only after a first call that worked: a failed one shows no sources below.
+    if enrichment and unjudged:
+        logger.info("judging %d more sites the first origin call left unjudged", len(unjudged))
+        enrichment.update(await enrich(unjudged))
 
     # Only domains the model positively classified as independent are shown. A domain it never classified (outside
     # the enrichment cap, malformed entry, or the call failed) can't be vouched
@@ -1018,6 +1031,9 @@ async def run_grounding(
         logger.warning("origin classification unavailable; showing no sources rather than unverified ones")
         return empty_sources("Sources couldn't be checked for independence this run, so none are shown.", query_log)
     kept_domains = [d for d in classified.domain_pages if enrichment.get(d, {}).get("origin") in _SHOWN_ORIGINS]
+    if len(kept_domains) > _MAX_ENRICHED_DOMAINS:
+        # Most-surfaced first; sorted() keeps the found order among ties.
+        kept_domains = sorted(kept_domains, key=lambda d: -domain_counts.get(d, 0))[:_MAX_ENRICHED_DOMAINS]
     for domain in classified.domain_pages:
         if domain not in kept_domains:
             logger.info("dropping %s: origin=%s", domain, enrichment.get(domain, {}).get("origin", "unclassified"))

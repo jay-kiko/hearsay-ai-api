@@ -431,7 +431,8 @@ def _site_search(seen, per_question=3, fail_top_up=False):
     return fake
 
 
-async def _run_counted(monkeypatch, *, per_question=3, fail_top_up=False, drop=()):
+async def _run_counted(monkeypatch, *, per_question=3, fail_top_up=False, drop=(), origins=None, omit=()):
+    origins = origins or {}
     seen = {"search": [], "filtered": []}
     prompts = {"p1": ["a1", "a2", "a3", "a4"], "p2": ["b1", "b2", "b3"]}
 
@@ -441,8 +442,9 @@ async def _run_counted(monkeypatch, *, per_question=3, fail_top_up=False, drop=(
             seen["filtered"].append([sq.host_of(u) for u in pages.values()])
             return {"relevantPages": [n for n, u in pages.items() if sq.host_of(u) not in drop]}
         domains = [line[2:].split(":")[0] for line in user.splitlines() if line.startswith("- site")]
-        seen["enriched"] = domains
-        return {"sources": [{"domain": d, "type": "Blog", "keywords": [], "origin": "independent"} for d in domains]}
+        seen.setdefault("enriched", []).append(domains)
+        return {"sources": [{"domain": d, "type": "Blog", "keywords": [], "origin": origins.get(d, "independent")}
+                            for d in domains if d not in omit]}
 
     monkeypatch.setattr(grounding, "call_web_search", _site_search(seen, per_question, fail_top_up))
     monkeypatch.setattr(grounding, "call_structured", fake_structured)
@@ -480,10 +482,30 @@ async def test_a_failed_top_up_keeps_the_first_round(monkeypatch):
     assert {q.question for q in sources.queries} == {"a1", "a2", "b2", "b3"}
 
 
-async def test_at_most_thirty_sites_are_checked(monkeypatch):
+async def test_at_most_thirty_sites_are_kept(monkeypatch):
     seen, sources = await _run_counted(monkeypatch, per_question=8)  # 4 x 8 = 32 sites
-    assert len(seen["enriched"]) == grounding._MAX_ENRICHED_DOMAINS == 30
-    assert len(sources.source_intel) == 30
+    assert [len(b) for b in seen["enriched"]] == [30, 2]  # every site judged
+    assert grounding._MAX_ENRICHED_DOMAINS == 30 and len(sources.source_intel) == 30
+
+
+async def test_sites_past_the_cap_replace_dropped_stores(monkeypatch):
+    # The first 30 include 5 affiliates: the 2 past the cap are judged too, so
+    # 27 independent sites are shown, not 25.
+    stores = {f"site{i}-0.example": "affiliate" for i in range(1, 5)} | {"site1-1.example": "affiliate"}
+    seen, sources = await _run_counted(monkeypatch, per_question=8, origins=stores)
+    assert [len(b) for b in seen["enriched"]] == [30, 2]
+    assert len(sources.source_intel) == 27 and not {s.domain for s in sources.source_intel} & set(stores)
+
+
+async def test_a_site_the_model_left_out_is_judged_again(monkeypatch):
+    seen, sources = await _run_counted(monkeypatch, omit={"site1-0.example"})
+    assert seen["enriched"][1] == ["site1-0.example"]
+    assert "site1-0.example" not in {s.domain for s in sources.source_intel}  # left out twice: never vouched for
+
+
+async def test_nothing_is_judged_twice_when_the_first_call_covers_every_site(monkeypatch):
+    seen, _ = await _run_counted(monkeypatch)
+    assert len(seen["enriched"]) == 1
 
 
 async def test_question_choice_rotates_so_later_categories_get_searched(calls):

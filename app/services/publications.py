@@ -79,8 +79,8 @@ _SCHEMA = {
                     "personaIds": {"type": "array", "items": {"type": "string"},
                                    "description": "Ids of the given personas who read it."},
                     "why": {"type": "string", "description": (
-                        f"At most {WHY_MAX_WORDS} words: who reads it and why that fits, e.g. 'Read by corporate "
-                        "travel buyers who shortlist venues.' No brand names.")},
+                        f"One short sentence, at most {WHY_MAX_WORDS} words: who reads it and why that fits, e.g. "
+                        "'Read by corporate travel buyers who shortlist venues.' No brand names, no dashes.")},
                 },
                 "required": ["name", "domain", "kind", "language", "market", "personaIds", "why"],
             },
@@ -121,6 +121,26 @@ def _words(text: object, cap: int) -> str:
     return text if text and len(text.split()) <= cap and "—" not in text else ""
 
 
+def _why(text: object) -> str:
+    """The research's reason, kept to WHY_MAX_WORDS. Thrown away whole when
+    too long, it left 4 of 6 titles in one live run with no reason at all,
+    so an overlong one is cut at its first sentence or last clause break
+    that fits (never mid-clause), and a dash aside becomes a comma."""
+    text = " ".join(str(text or "").split())
+    text = re.sub(r"\s*[—–]\s*|\s+-\s+", ", ", text)
+    words = text.split()
+    if len(words) <= WHY_MAX_WORDS:
+        return text
+    first = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+    if len(first.split()) <= WHY_MAX_WORDS:
+        return first
+    head = " ".join(words[:WHY_MAX_WORDS])
+    cut = max(head.rfind(","), head.rfind(";"), head.rfind(":"))
+    if cut > 0 and len(head[:cut].split()) >= 6:
+        return head[:cut].rstrip() + "."
+    return ""
+
+
 def _parse(result: dict, persona_ids: set[str]) -> list[Candidate]:
     out: list[Candidate] = []
     seen: set[str] = set()
@@ -135,7 +155,7 @@ def _parse(result: dict, persona_ids: set[str]) -> list[Candidate]:
         out.append(Candidate(
             name=name, domain=domain, kind=str(item.get("kind") or "Consumer"),
             language=_words(item.get("language"), 3), market=_words(item.get("market"), 4),
-            why=_words(item.get("why"), WHY_MAX_WORDS),
+            why=_why(item.get("why")),
             persona_ids=[p for p in item.get("personaIds") or [] if p in persona_ids],
         ))
     return out

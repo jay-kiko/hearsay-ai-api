@@ -127,3 +127,16 @@ def test_what_the_run_measured_is_attached_and_labelled_apart():
     assert note is None
     assert actions.publications_for(None, sitelist=[], results=results, market="Singapore") == ([], actions.PUBLICATIONS_FAILED)
     assert actions.publications_for([], sitelist=[], results=results, market=None)[1] == actions.PUBLICATIONS_NO_MARKET
+
+
+@pytest.mark.parametrize("raw, shown", [
+    ("Read by venue buyers.", "Read by venue buyers."),
+    ("Read by parents — weekend plans.", "Read by parents, weekend plans."),
+    ("Singapore's top parenting site for weekend plans. It also runs events, giveaways and a newsletter every week.",
+     "Singapore's top parenting site for weekend plans."),
+    ("Singapore's most read family guide to weekend outings, with listings of every indoor play area and attraction in town",
+     "Singapore's most read family guide to weekend outings."),
+    (" ".join(["word"] * 30), ""),
+])
+def test_an_overlong_reason_is_cut_at_a_break_never_mid_clause(raw, shown):
+    assert publications._why(raw) == shown
