@@ -390,6 +390,26 @@ def strip_link_lists(text: str) -> str:
     return _LINK_RUN.sub(" ", text)
 
 
+def public_only_client(*, timeout: float):
+    """An HTTP client for URLs taken from search results (attacker-influenced
+    input): every request, redirect hops included, is checked syntactically
+    and by DNS resolution for non-public addresses, raising _BlockedAddress."""
+    import httpx  # local: keeps the pure helpers above importable without it
+
+    async def _guard(request: "httpx.Request") -> None:
+        url = str(request.url)
+        if not is_public_http_url(url) or not await resolves_public(request.url.host):
+            raise _BlockedAddress(url)
+
+    return httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=timeout,
+        max_redirects=3,
+        headers={"User-Agent": _BROWSER_UA},
+        event_hooks={"request": [_guard]},
+    )
+
+
 async def check_pages(
     urls: list[str], *, timeout: float = 6.0, page_deadline: float = 20.0, concurrency: int = 8
 ) -> dict[str, PageCheck]:
@@ -406,20 +426,7 @@ async def check_pages(
     results: dict[str, PageCheck] = {}
     semaphore = asyncio.Semaphore(concurrency)
 
-    async def _guard(request: "httpx.Request") -> None:
-        # Runs on every redirect hop too, so a public page can't bounce us to
-        # an internal address.
-        url = str(request.url)
-        if not is_public_http_url(url) or not await resolves_public(request.url.host):
-            raise _BlockedAddress(url)
-
-    async with httpx.AsyncClient(
-        follow_redirects=True,
-        timeout=timeout,
-        max_redirects=3,
-        headers={"User-Agent": _BROWSER_UA},
-        event_hooks={"request": [_guard]},
-    ) as client:
+    async with public_only_client(timeout=timeout) as client:
 
         async def _one(url: str) -> None:
             if not is_public_http_url(url):

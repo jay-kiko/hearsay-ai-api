@@ -56,23 +56,27 @@ class Settings(BaseSettings):
     persona_count: int = 4
     persona_concurrency: int = 4
     job_ttl_seconds: int = 1800
+    # Finished runs are saved to codes.db (app.reports) and kept this long, so
+    # a code can reopen its reports after the in-memory job is gone.
+    report_ttl_days: int = 30
     # A redemption unfinished after this long belongs to a lost job and is
     # refunded. Well past the longest job (calls time out at 180s, with retries).
     stale_job_seconds: int = 3600
     # Source pages read through Anthropic's web_fetch when they block our own
     # fetcher: at most this many per run (~1 cent each on the fast tier), each
     # capped at this much page text.
-    web_fetch_max_pages: int = 10
+    # 15 since runs check up to 30 sites, not 15.
+    web_fetch_max_pages: int = 15
     web_fetch_max_content_tokens: int = 20000
     # Fills the sitelist's CPM / formats / buyability from the Singapore DSP
-    # export for Singapore runs. Off until the actions feature that uses it is
-    # built, so every market's report behaves the same.
-    sitelist_inventory: bool = False
+    # export for Singapore runs. Actions' media plan reads the inventory
+    # directly (actions.build_media_plan), whatever this says.
+    sitelist_inventory: bool = True
     # The whole source step (searches, classification, page reads) runs beside
     # the persona calls; past this, the job completes without sources rather
     # than waiting on it (sources are enrichment, invariant 6).
     grounding_deadline_seconds: float = 300.0
-    # The insights call (diagnosis, opportunities, radar) is enrichment too: one
+    # The insights call (diagnosis, radar, Actions wording) is enrichment too: one
     # live run sat on it for ~6 minutes while others take 30-60s. Past this the
     # job completes without it, and says so (AnalysisComplete.insights_note).
     insights_deadline_seconds: float = 240.0

@@ -167,10 +167,13 @@ how they're produced:
 Sources are found the way a buyer finds them, never by looking the brand up
 (`app/services/grounding.py`):
 
-- **One brand-free search per persona.** A single web-search call gets each
-  persona's first generated prompt as a numbered list and is told to search
-  each one in its own wording — no brand, competitor, industry label or brand
-  summary is in the request. Every search the model actually ran is returned in
+- **Two brand-free searches per persona, 20 to 30 sites.** Each of a persona's
+  first two buyer questions (rotating through its prompts) is searched in its
+  own call, in its own wording — no brand, competitor, industry label or brand
+  summary is in the request. If fewer than 20 usable sites survive filtering,
+  each persona's next question is searched once more; at most 30 sites are
+  checked (most-surfaced first), and up to 15 bot-blocked pages are read
+  through `web_fetch`. Every search the model actually ran is returned in
   `Sources.queries` with the persona it came from; any search that named the
   brand or a competitor anyway is marked `dropped` and its results discarded.
   Searching *for* the brand made nearly every source "Visible" by construction.
@@ -203,15 +206,29 @@ Sources are found the way a buyer finds them, never by looking the brand up
 - `coverageNote` is set when a persona's question went unsearched or fewer than
   3 sources came back.
 
-Cost: about $0.09 per run on Haiku (4 searches). Measured stability (same
+Cost: about $0.09 per run on Haiku with one search per persona (4 searches,
+measured); two per persona plus the larger site cap is estimated at about
+$0.20 on Haiku and $0.35 on the standard tier for 4 personas, more when the
+top-up round runs. Measured stability (same
 inputs, two runs): 70% domain overlap for two gold cases, 9% for one where the
 model shortened the questions into keyword searches — search results are
 inherently noisy, so treat a single run's list as a sample.
 
 ## Singapore programmatic inventory
 
-**Off by default** (`SITELIST_INVENTORY=true` to turn it on): until the actions
-feature that uses it is built, every market's sitelist shows placeholders.
+**On by default** (`SITELIST_INVENTORY=false` to turn the sitelist overlay off).
+Actions' "Where to show up" media plan reads the inventory directly for
+Singapore runs either way. Other markets get the ads.txt tiers below and an
+`inventoryNote` saying rates cover Singapore only.
+
+A surfaced site outside the inventory is checked against its own `ads.txt`
+(`app/services/ads_txt.py`): the public file listing the ad systems allowed
+to sell its space. One that lists sellers is shown as "Sold programmatically"
+with those sellers and no rates; no file is "not sold programmatically"; a
+file we couldn't read (blocked, timed out) is "couldn't check". The fetch
+runs alongside the page reads through the same public-address checks, with
+no model call. On past Singapore runs, 7 of 11 running blogs listed sellers
+(0 were in the CSV); 0 of 13 B2B software sites did.
 
 The inventory **labels** sources; it never decides which pages are sources. When
 a source found by the buyer-question search is in the Singapore inventory, its

@@ -3,7 +3,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.models import (
-    AnalysisRequest, Competitor, Opportunity, PersonaExchange, PersonaIn, PersonaResult, RadarCategory,
+    AnalysisRequest, Competitor, PersonaExchange, PersonaIn, PersonaResult, RadarCategory,
     ScoreComponent, Sentiment,
 )
 from app.services import aggregation, insights_gen, prompt_gen
@@ -32,10 +32,7 @@ def test_overview_sentiment_uses_only_prompts_that_mentioned_the_brand():
 
 
 def test_one_bad_insight_entry_does_not_drop_the_rest():
-    good = {"title": "t", "type": "Source gap", "impact": "High", "effort": "Low", "detail": "d", "action": "a"}
-    bad = {**good, "impact": "Huge"}
-    assert len(insights_gen._parse_each([good, bad, "junk"], Opportunity)) == 1
-    radar = insights_gen._parse_each([{"name": "x", "score": 150}, {"name": "y"}], RadarCategory)
+    radar = insights_gen._parse_each([{"name": "x", "score": 150}, {"name": "y"}, "junk"], RadarCategory)
     assert [r.name for r in radar] == ["x"]
 
 
@@ -231,8 +228,19 @@ def test_insights_ask_for_distinct_points_without_a_padding_floor():
     from app.services import insights_gen
 
     assert "distinct point" in insights_gen._SYSTEM and "rather than padding" in insights_gen._SYSTEM
-    description = insights_gen._INPUT_SCHEMA["properties"]["opportunities"]["description"]
-    assert "4-6" not in description and "at least 2" in description
+
+
+def test_actions_wording_is_asked_for_only_with_a_brief_and_capped_in_the_schema():
+    from app.services import actions, insights_gen
+
+    assert "actions" not in insights_gen._schema(False)["properties"]
+    schema = insights_gen._schema(True)
+    assert "actions" in schema["required"]
+    gap = schema["properties"]["actions"]["properties"]["gaps"]["items"]["properties"]
+    # The caps the checks enforce are the caps the model is told.
+    assert f"at most {actions.STATEMENT_MAX_WORDS} words" in gap["statement"]["description"].lower()
+    assert f"at most {actions.LABEL_MAX_WORDS} words" in gap["label"]["description"].lower()
+    assert f"at most {actions.PHRASE_MAX_WORDS} words" in gap["credited"]["description"].lower()
 
 
 

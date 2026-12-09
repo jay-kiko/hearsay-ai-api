@@ -157,9 +157,10 @@ def test_plan_has_fixed_wording_in_gap_order():
     assert brief.actions[1].title == "Get named on own.example: own.example guide"
 
 
-def _entry(name, questions, persona_ids):
+def _entry(name, questions, persona_ids, ads_txt=None, sellers=()):
     return SitelistEntry(name=name, category="News", score=None, inventory=[], availability="Unknown", cpm="—",
-                         buyable=False, questions=questions, persona_ids=persona_ids)
+                         buyable=False, questions=questions, persona_ids=persona_ids, ads_txt=ads_txt,
+                         sellers=list(sellers))
 
 
 SITES = {
@@ -170,21 +171,139 @@ SITES = {
 }
 
 
-def test_media_plan_buys_surfaced_sites_in_the_inventory(monkeypatch):
+def test_media_plan_tiers_surfaced_sites_by_what_was_measured(monkeypatch):
     monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
-    sitelist = [_entry("sethlui.com", 1, ["p1"]), _entry("asiaone.com", 2, ["p1", "p2"]), _entry("blog.example", 2, [])]
+    sitelist = [
+        _entry("sethlui.com", 1, ["p1"]), _entry("asiaone.com", 2, ["p1", "p2"], ads_txt="sells"),
+        _entry("runblog.example", 1, ["p2"], ads_txt="sells", sellers=["Raptive", "Google"]),
+        _entry("bigblog.example", 3, ["p1"], ads_txt="sells", sellers=["Google"]),
+        _entry("forum.example", 2, [], ads_txt="none"), _entry("blocked.example", 1, [], ads_txt="unknown"),
+        _entry("old.example", 1, []),
+    ]
     media = actions.build_media_plan(sitelist, "Singapore")
     assert media.available
+    # In the inventory wins over ads.txt: it has the rates.
     assert [(s.domain, s.questions, s.cpm_min, s.bid_requests) for s in media.sites] == [
         ("asiaone.com", 2, 0.42, 30000000), ("sethlui.com", 1, 0.16, 4000000)]
-    assert media.not_in_inventory == ["blog.example"]
+    assert [(s.domain, s.sellers) for s in media.programmatic] == [
+        ("bigblog.example", ["Google"]), ("runblog.example", ["Raptive", "Google"])]
+    assert media.not_programmatic == ["forum.example"]
+    # Unread or never checked is not "doesn't sell".
+    assert media.unchecked == ["blocked.example", "old.example"]
     brief = build(RESULTS, sitelist=sitelist)
-    assert brief.actions[-1].channel == "Programmatic" and "2 sites" in brief.actions[-1].title
+    assert brief.actions[-1].channel == "Programmatic" and "4 sites" in brief.actions[-1].title
 
 
-def test_no_media_plan_outside_the_inventory_market(monkeypatch):
+def test_media_plan_says_when_nothing_found_sells_ads(monkeypatch):
     monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
-    media = actions.build_media_plan([_entry("asiaone.com", 2, [])], "Kenya")
-    assert not media.available and media.sites == [] and media.note
-    assert all(a.channel != "Programmatic" for a in build(RESULTS, sitelist=[_entry("asiaone.com", 2, [])],
-                                                          market="Kenya").actions)
+    media = actions.build_media_plan([_entry("forum.example", 2, [], ads_txt="none")], "Singapore")
+    assert media.available and not media.sites and not media.programmatic and "sell ads programmatically" in media.note
+    assert all(a.channel != "Programmatic"
+               for a in build(RESULTS, sitelist=[_entry("forum.example", 2, [], ads_txt="none")]).actions)
+
+
+def test_outside_the_inventory_market_only_ads_txt_tiers_show(monkeypatch):
+    monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
+    sitelist = [_entry("asiaone.com", 2, [], ads_txt="sells", sellers=["Google"]), _entry("x.example", 1, [])]
+    media = actions.build_media_plan(sitelist, "Kenya")
+    # ads.txt everywhere; the Singapore inventory's rates never leak into another market.
+    assert media.available and media.sites == [] and media.inventory_note == actions.INVENTORY_NOTE
+    assert [s.domain for s in media.programmatic] == ["asiaone.com"] and media.inventory_as_of is None
+    assert build(RESULTS, sitelist=sitelist, market="Kenya").actions[-1].channel == "Programmatic"
+    assert actions.build_media_plan(sitelist, "Singapore").inventory_note is None
+
+
+# ── Generated wording: kept only when it passes every check ─────────
+
+WORDED = {
+    # p2: Rival named in 3 of 3 answers, Acme in 0. p3: Other 2 of 3, Acme 1.
+    "p2": persona([answer("Rival", "Other", text="Rival has a late rooftop bar. Other is cheaper."),
+                   answer("Rival", text="Rival is calm and adults-only at night."), answer("Rival")]),
+    "p3": persona([answer("Other", BRAND), answer("Other"), answer("Rival")]),
+}
+
+
+def apply(generated, results=WORDED, brief=None, **kw):
+    brief = brief or build(results, market="Kenya")
+    return actions.apply_generated(brief, generated, results=results, brand=BRAND, competitors=COMPETITORS,
+                                   brand_match_names=[BRAND], **kw)
+
+
+def gap_entry(**fields):
+    return {"gaps": [{"id": "g1", "label": "Evenings out", "credited": [],
+                      "statement": "Couples are sent to Rival for late, adults-only evenings, in 3 of 3 answers.",
+                      **fields}], "verdict": ""}
+
+
+def test_a_statement_and_label_that_pass_replace_the_fallback():
+    gap = apply(gap_entry()).gaps[0]
+    assert gap.generated and gap.label == "Evenings out"
+    assert gap.statement == "Couples are sent to Rival for late, adults-only evenings, in 3 of 3 answers."
+
+
+def test_a_statement_with_a_number_it_was_not_given_is_rejected_with_its_label():
+    fallback = build(WORDED, market="Kenya").gaps[0]
+    gap = apply(gap_entry(statement="Rival wins 9 of 12 answers with couples.")).gaps[0]
+    assert not gap.generated and (gap.statement, gap.label) == (fallback.statement, fallback.label)
+
+
+def test_a_statement_naming_a_competitor_these_answers_never_name_is_rejected():
+    results = {"p1": persona([answer("Rival"), answer("Rival")])}
+    assert not apply(gap_entry(statement="Couples hear Other and Rival instead."), results=results).gaps[0].generated
+    assert apply(gap_entry(statement="Couples hear Rival instead."), results=results).gaps[0].generated
+
+
+def test_stock_phrasing_em_dashes_overlong_text_and_named_labels_are_rejected():
+    for bad in ({"statement": "Rival offers a seamless evening."}, {"statement": "Rival wins — every time."},
+                {"statement": " ".join(["word"] * (actions.STATEMENT_MAX_WORDS + 1))},
+                {"label": "Acme evenings"}, {"label": "rival nights"}, {"label": "one two three four"}):
+        assert not apply(gap_entry(**bad)).gaps[0].generated, bad
+
+
+def test_credited_phrases_must_be_copied_from_a_leader_sentence():
+    gap = apply(gap_entry(credited=[
+        "late ROOFTOP bar",     # in a sentence naming Rival: kept, as the answer wrote it
+        "is cheaper",           # its sentence names Other, not the leader
+        "infinity pool",        # in no answer
+        "Rival is calm",        # names a brand itself
+        "adults-only at night",
+    ])).gaps[0]
+    assert gap.credited == ["late rooftop bar", "adults-only at night"]
+
+
+def test_the_verdict_may_only_use_given_numbers():
+    brief = build(WORDED, market="Kenya")
+    assert brief.verdict and not brief.verdict_generated  # the plain fallback
+    ok = apply({"gaps": [], "verdict": f"Rival owns couples; closing two gaps lifts you from {brief.score}."})
+    assert ok.verdict_generated
+    assert not apply({"gaps": [], "verdict": "Closing the gaps adds 40 points."}).verdict_generated
+
+
+def test_topics_in_every_market_screened_for_names(monkeypatch):
+    monkeypatch.setattr(inventory, "load_sites", lambda: SITES)
+    brief = build(WORDED, market="Kenya")
+    generated = {"gaps": [], "verdict": "", "topics": [
+        {"personaId": "p2", "topics": ["date night ideas", "Rival deals", "rooftop bars", "date night ideas",
+                                       "a topic far too many words long"]},
+        {"personaId": "nope", "topics": ["x"]},
+    ]}
+    out = apply(generated, brief=brief)
+    assert [(t.persona_id, t.topics) for t in out.topics] == [("p2", ["date night ideas", "rooftop bars"])]
+    # An older report's plan without one (available=False) still asks for none.
+    no_plan = brief.model_copy(update={"media": brief.media.model_copy(update={"available": False})})
+    assert apply(generated, brief=no_plan).topics == []
+
+
+def test_a_malformed_reply_leaves_the_brief_as_it_was():
+    brief = build(WORDED, market="Kenya")
+    for junk in (None, [], "text", {"gaps": "x"}, {"gaps": [None, {"id": 3}], "verdict": 5, "topics": "x"}):
+        assert apply(junk, brief=brief) == brief, junk
+
+
+def test_the_model_is_given_counts_and_real_answers_only():
+    brief = build(WORDED, market="Kenya")
+    given = actions.generation_input(brief, WORDED, PERSONAS)
+    first = given["gaps"][0]
+    assert first["answersNamingLeader"] == "3 of 3" and first["answersNamingYou"] == "0 of 3"
+    assert first["answersNamingLeaderNotYou"][0] == "Rival has a late rooftop bar. Other is cheaper."
+    assert [p["id"] for p in given["topicPersonas"]] == ["p2", "p3"]

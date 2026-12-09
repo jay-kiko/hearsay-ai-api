@@ -22,7 +22,7 @@ from typing import Literal
 
 import aiosqlite
 
-from app.models import CamelModel
+from app.models import CamelModel, ReportSummary
 
 _ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O/1/I/L — easy to read out loud
 CodeStatus = Literal["unknown", "revoked", "exhausted", "valid"]
@@ -47,6 +47,21 @@ CREATE TABLE IF NOT EXISTS code_redemptions (
     -- rows from before this column existed).
     outcome TEXT
 );
+
+-- Finished runs, saved under the code that paid for them (app.reports).
+-- body is the compressed StoredReport; the other columns list it cheaply.
+CREATE TABLE IF NOT EXISTS reports (
+    job_id TEXT PRIMARY KEY,
+    code TEXT NOT NULL REFERENCES access_codes(code),
+    created_at TEXT NOT NULL,
+    brand TEXT NOT NULL,
+    industry TEXT NOT NULL,
+    market TEXT,
+    personas INTEGER NOT NULL,
+    visibility_score INTEGER NOT NULL,
+    body BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reports_by_code ON reports(code, created_at);
 """
 
 
@@ -231,6 +246,44 @@ class CodeStore:
             rows = await cursor.fetchall()
         stale = [job_id for job_id, redeemed_at in rows if job_id not in running and _before(redeemed_at, cutoff)]
         return sum([await self.refund(job_id) for job_id in stale])
+
+    async def save_report(self, summary: ReportSummary, body: bytes) -> bool:
+        """Saves a finished run under the code its redemption spent. False when
+        the job has no redemption (nothing to file it under)."""
+        cursor = await self._db.execute(
+            "INSERT OR REPLACE INTO reports (job_id, code, created_at, brand, industry, market, personas, "
+            "visibility_score, body) SELECT ?, code, ?, ?, ?, ?, ?, ?, ? FROM code_redemptions WHERE job_id = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (summary.job_id, summary.created_at, summary.brand, summary.industry, summary.market, summary.personas,
+             summary.visibility_score, body, summary.job_id),
+        )
+        await self._db.commit()
+        return bool(cursor.rowcount)
+
+    async def list_reports(self, code: str) -> list[ReportSummary]:
+        async with self._db.execute(
+            "SELECT job_id, created_at, brand, industry, market, personas, visibility_score FROM reports "
+            "WHERE code = ? ORDER BY created_at DESC",
+            (code,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [ReportSummary(job_id=r[0], created_at=r[1], brand=r[2], industry=r[3], market=r[4], personas=r[5],
+                              visibility_score=r[6]) for r in rows]
+
+    async def report_body(self, job_id: str, code: str) -> bytes | None:
+        """A report's body, only for the code that paid for it."""
+        async with self._db.execute(
+            "SELECT body FROM reports WHERE job_id = ? AND code = ?", (job_id, code)
+        ) as cursor:
+            row = await cursor.fetchone()
+        return row[0] if row else None
+
+    async def delete_reports_before(self, cutoff: str) -> int:
+        """Deletes reports created before an ISO-8601 UTC time (same format as
+        created_at, so they compare as strings)."""
+        cursor = await self._db.execute("DELETE FROM reports WHERE created_at < ?", (cutoff,))
+        await self._db.commit()
+        return cursor.rowcount
 
     async def register_prompt_call(self, code: str, max_calls: int) -> CallStatus:
         """Soft throttle on the unconsumed /api/prompts and /api/detect paths: capped, not spent."""

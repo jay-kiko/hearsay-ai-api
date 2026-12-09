@@ -1,7 +1,7 @@
 """§07 Competitive insights — one AI reasoning pass over a completed analysis.
 
 Competitor diagnosis (why rivals win / where the brand wins / gaps), the
-Opportunities list, and the brand-strength radar all need judgment over the
+wording of the Actions brief, and the brand-strength radar all need judgment over the
 whole run (every persona's mentions/sentiment/rank, share of voice, cited
 sources) — not something deterministic math (app.services.aggregation) or
 search grounding alone produces. Bundled into one structured call rather than
@@ -13,6 +13,11 @@ signal being measured (that's pipeline.py's job). It runs once per job on the
 quality model (its text is what a client reads), is fed the same prompt-level
 counts and measured source data the UI shows so its claims can't contradict
 them, and fails open (empty results) rather than sinking the job.
+
+Actions are chosen and counted by app.services.actions before this call; it
+only words them (a statement and label per gap, the phrases the leader is
+credited with, a verdict, contextual topics), and actions.apply_generated
+keeps each piece only if it passes its checks.
 """
 from __future__ import annotations
 
@@ -23,7 +28,6 @@ from app.config import get_settings
 from app.models import (
     Competitor,
     CompetitorDiagnosis,
-    Opportunity,
     PersonaIn,
     PersonaResult,
     Product,
@@ -35,8 +39,6 @@ from app.services.anthropic_client import call_structured
 from app.services.common import clean_str_list
 
 logger = logging.getLogger("hearsay.insights")
-
-_IMPACT_RANK = {"High": 3, "Medium": 2, "Low": 1}
 
 _TOOL_NAME = "generate_competitive_insights"
 _INPUT_SCHEMA = {
@@ -56,27 +58,6 @@ _INPUT_SCHEMA = {
             "type": "array",
             "items": {"type": "string"},
             "description": "Buyer scenarios/query types the brand is essentially invisible in. Each at most 12 words.",
-        },
-        "opportunities": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "At most 8 words."},
-                    "type": {
-                        "type": "string",
-                        "enum": ["Critical gap", "Source gap", "Competitive", "Keyword gap", "Community"],
-                    },
-                    "impact": {"type": "string", "enum": ["High", "Medium", "Low"]},
-                    "effort": {"type": "string", "enum": ["High", "Medium", "Low"]},
-                    "detail": {"type": "string", "description": "One sentence, at most 25 words, on what the data actually shows."},
-                    "action": {"type": "string", "description": "One concrete, specific next step, at most 20 words."},
-                },
-                "required": ["title", "type", "impact", "effort", "detail", "action"],
-            },
-            # Not "4-6": a floor that high pushed the model to pad with reworded
-            # repeats when the data only supported two or three real points.
-            "description": "Up to 6 (at least 2) concrete, specific opportunities grounded in this run's actual data, each a distinct fix — never generic advice.",
         },
         "radarCategories": {
             "type": "array",
@@ -102,27 +83,77 @@ _INPUT_SCHEMA = {
             ),
         },
     },
-    "required": ["rivalWins", "brandWins", "gaps", "opportunities", "radarCategories"],
+    "required": ["rivalWins", "brandWins", "gaps", "radarCategories"],
 }
+
+# Added to the schema only when there is an Actions brief to word. Caps match
+# actions.*_MAX_WORDS, which reject anything longer.
+_ACTIONS_PROPERTY = {
+    "type": "object",
+    "properties": {
+        "gaps": {
+            "type": "array",
+            "description": "One entry per gap given under Actions, by its id.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "label": {"type": "string", "description": "What this buyer is after, at most 3 words, e.g. 'Couples' evenings'. No brand names."},
+                    "statement": {"type": "string", "description": (
+                        "At most 30 words. Who this buyer is sent to and what those answers reward, from the "
+                        "answers given. Only numbers given for this gap. No advice.")},
+                    "credited": {"type": "array", "items": {"type": "string"}, "description": (
+                        "Up to 3 phrases, at most 6 words each, copied exactly from the answers given, that the "
+                        "leader is praised for in the same sentence. No brand names in the phrase.")},
+                },
+                "required": ["id", "label", "statement", "credited"],
+            },
+        },
+        "verdict": {"type": "string", "description": (
+            "At most 30 words: where the brand leads, where it loses, and what closing the gaps is worth, using "
+            "only the numbers given.")},
+        "topics": {
+            "type": "array",
+            "description": "Only when topicPersonas is given: contextual ad-targeting topics per persona.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "personaId": {"type": "string"},
+                    "topics": {"type": "array", "items": {"type": "string"},
+                               "description": "Up to 4 topics, at most 4 words each, that this buyer reads about. No brand names."},
+                },
+                "required": ["personaId", "topics"],
+            },
+        },
+    },
+    "required": ["gaps", "verdict"],
+}
+
+
+def _schema(with_actions: bool) -> dict:
+    if not with_actions:
+        return _INPUT_SCHEMA
+    return {**_INPUT_SCHEMA, "properties": {**_INPUT_SCHEMA["properties"], "actions": _ACTIONS_PROPERTY},
+            "required": [*_INPUT_SCHEMA["required"], "actions"]}
 
 _SYSTEM = (
     "You are a competitive-intelligence analyst reviewing the completed results of an AI-visibility study: "
     "real AI-generated answers to realistic buyer questions, scored for whether/how/where a brand got "
-    "mentioned versus its named competitors. For rivalWins/brandWins/gaps/opportunities, reason only from the "
+    "mentioned versus its named competitors. For rivalWins/brandWins/gaps/actions, reason only from the "
     "evidence given — every claim should trace back to a specific persona result, product share, or cited "
     "source in the data, not generic industry knowledge. Be concrete and specific, never generic filler "
     "advice. The one exception is the radar: even when a brand has thin or zero organic mentions to reason "
     "from directly, still choose dimensions from the brand/industry/buyer context and score them (low, if "
     "that's what the near-invisibility warrants) — never leave radar empty just because the rest of the "
     "evidence is thin. Radar dimensions must be chosen to fit this specific brand's actual category and buyer "
-    "context, not assumed to be software-buyer axes. A 'Source gap' or 'Community' opportunity must name a "
-    "specific source from the list given and cite its measured gap (e.g. rivals named there, brand absent); "
-    "if no source list is given, don't produce those types. Write like a sharp colleague, not a consultant "
+    "context, not assumed to be software-buyer axes. Actions are already chosen and counted: word only the "
+    "gaps given, by id, from the answers and numbers given for each, and never add a gap, a number or a fix. "
+    "Write like a sharp colleague, not a consultant "
     "deck: short, plain sentences with the specific number or example up front. No filler openers "
     "('It is important to', 'Consider'), no jargon ('leverage', 'ensure', 'robust', 'holistic', "
-    "'synergy'), no em dashes. Every item must make a distinct point. A gap must not restate a rivalWin, an "
-    "opportunity must not just reword a gap, and no two opportunities may share the same underlying fix. If "
-    "the data only supports a few distinct points, return fewer items rather than padding."
+    "'synergy'), no em dashes. Every item must make a distinct point. A gap must not restate a rivalWin, and "
+    "no two gap statements may open the same way. If the data only supports a few distinct points, return "
+    "fewer items rather than padding."
 )
 
 
@@ -138,6 +169,7 @@ def _user_prompt(
     results: dict[str, PersonaResult],
     products: list[Product],
     sources: Sources,
+    actions: dict | None = None,
 ) -> str:
     # Answer-level, from the same function as every number the UI shows
     # ("mentioned in 14 of 36 answers") — a persona-level boolean let the text
@@ -183,8 +215,7 @@ def _user_prompt(
         f"{json.dumps([p.model_dump(by_alias=True) for p in products], indent=2)}"
     )
     # Measured per source: who surfaced it, whether the brand and each rival
-    # are named on it, and the gap. Source/community opportunities must come
-    # from these, not be guessed.
+    # are named on it, and the gap.
     source_rows = [
         {"domain": i.domain, "type": i.category, "reach": i.influence, "surfacedBy": i.personas,
          "brandVisibility": i.visibility, "brandMentions": i.mentions,
@@ -197,8 +228,14 @@ def _user_prompt(
         "wrote it, so call it a vendor's article, never independent opinion; \"Couldn't verify\" means the page couldn't be read, so "
         f"brand presence there is unknown, not absent):\n{json.dumps(source_rows, indent=2) if source_rows else 'none found'}"
     )
+    if actions is not None:
+        lines.append(
+            "\nActions (chosen and counted already; word each gap by id, quote phrases only from its answers):\n"
+            f"{json.dumps(actions, indent=2)}"
+        )
     lines.append(
-        "\nProduce the competitor diagnosis, a concrete opportunities list, and the brand-strength radar."
+        "\nProduce the competitor diagnosis, the brand-strength radar"
+        + (", and the wording for the Actions." if actions is not None else ".")
     )
     return "\n".join(lines)
 
@@ -228,9 +265,12 @@ async def generate_insights(
     results: dict[str, PersonaResult],
     products: list[Product],
     sources: Sources,
-) -> tuple[CompetitorDiagnosis, list[Opportunity], list[RadarCategory]]:
+    actions: dict | None = None,
+) -> tuple[CompetitorDiagnosis, list[RadarCategory], dict | None]:
+    """(diagnosis, radar, raw Actions wording). The wording is unchecked: pass
+    it to actions.apply_generated."""
     settings = get_settings()
-    empty = (CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], [])
+    empty = (CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], None)
 
     if not results:
         return empty
@@ -251,16 +291,16 @@ async def generate_insights(
                 results=results,
                 products=products,
                 sources=sources,
+                actions=actions,
             ),
             tool_name=_TOOL_NAME,
-            tool_description="Return the competitor diagnosis, opportunities, and radar categories.",
-            input_schema=_INPUT_SCHEMA,
+            tool_description="Return the competitor diagnosis, radar categories and the Actions wording.",
+            input_schema=_schema(actions is not None),
             # Same failure mode confirmed live in grounding.py's source
-            # enrichment call: rivalWins/brandWins/gaps/opportunities/
+            # enrichment call: rivalWins/brandWins/gaps/actions/
             # radarCategories in one JSON tool call can legitimately exceed
-            # 2048 tokens for a verbose run (several detailed opportunities
-            # alone can approach it), and radarCategories — last in the
-            # schema — is exactly what gets cut when that happens.
+            # 2048 tokens for a verbose run, and the last field in the
+            # schema is exactly what gets cut when that happens.
         )
         # Tool output isn't a hard type guarantee; anything unparseable falls
         # through to the same fail-open empty result as a call failure.
@@ -269,17 +309,13 @@ async def generate_insights(
             brand_wins=clean_str_list(result.get("brandWins")),
             gaps=clean_str_list(result.get("gaps")),
         )
-        # Validated entry by entry: one malformed opportunity (a bad enum
-        # value) used to raise and empty the whole diagnosis/radar with it.
-        opportunities = _parse_each(result.get("opportunities"), Opportunity)
-        # The Opportunities view promises "ranked by impact" — the model's
-        # own generation order doesn't reliably match that, so enforce it
-        # deterministically rather than trust output order.
-        opportunities.sort(key=lambda o: _IMPACT_RANK.get(o.impact, 0), reverse=True)
+        # Validated entry by entry: one malformed entry used to raise and
+        # empty the whole diagnosis/radar with it.
         radar = _parse_each(result.get("radarCategories"), RadarCategory)
         for r in radar:
             r.score = max(0, min(100, r.score))
-        return diagnosis, opportunities, radar
+        wording = result.get("actions") if isinstance(result.get("actions"), dict) else None
+        return diagnosis, radar, wording
     except Exception:
         logger.exception("insights generation failed, returning empty insights")
         return empty

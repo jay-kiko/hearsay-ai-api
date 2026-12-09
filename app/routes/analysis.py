@@ -9,11 +9,10 @@ from app.job_store import get_job_store, new_job_id
 from app.models import (
     AnalysisRequest,
     AnalysisStartResponse,
-    AnswerOut,
     JobSnapshot,
     PersonaAnswers,
-    PromptAnswers,
 )
+from app.reports import persona_answers
 from app.routes._access import require_usable_code
 from app.runner import run_job
 
@@ -81,17 +80,7 @@ async def get_answers(job_id: str, persona: str) -> PersonaAnswers:
     event = job.personas.get(persona)
     if event is None or event.result is None:
         raise HTTPException(status_code=404, detail="No answers for this persona")
-    return PersonaAnswers(
-        persona_id=persona,
-        prompts=[
-            PromptAnswers(
-                prompt=ex.prompt,
-                answers=[AnswerOut(mentioned=a.mentioned, sentiment=a.sentiment, rank=a.rank, names=a.names,
-                                   parts=a.parts) for a in ex.samples],
-            )
-            for ex in event.result.exchanges
-        ],
-    )
+    return persona_answers(persona, event.result)
 
 
 @router.get("/api/analysis/{job_id}", response_model=JobSnapshot)

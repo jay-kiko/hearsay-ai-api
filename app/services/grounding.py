@@ -39,7 +39,7 @@ from app.models import (
     SourceQuery,
     Sources,
 )
-from app.services import inventory
+from app.services import ads_txt, inventory
 from app.services import source_quality as sq
 from app.services.anthropic_client import call_structured, call_web_fetch, call_web_search
 from app.services.common import clean_str_list
@@ -417,7 +417,7 @@ async def _enrich_sources(
 
 def _build_sitelist(
     publishers: list[Publisher], reach: dict[str, int], questions: int, *, use_inventory: bool = False,
-    persona_ids: dict[str, list[str]] | None = None,
+    persona_ids: dict[str, list[str]] | None = None, ads: dict[str, ads_txt.AdsTxt] | None = None,
 ) -> list[SitelistEntry]:
     """`score` is reach: the share of buyer questions that surfaced the site.
     CPM / availability / creative types come from the Singapore programmatic
@@ -441,6 +441,8 @@ def _build_sitelist(
                 cpm_min=fields["cpmMin"] if fields else None,
                 cpm_max=fields["cpmMax"] if fields else None,
                 bid_requests=fields["bidRequests"] if fields else None,
+                ads_txt=(found := (ads or {}).get(publisher.name)) and found.status,
+                sellers=found.sellers if found else [],
             )
         )
     return entries
@@ -465,7 +467,13 @@ def _reach_label(reach: int, questions: int) -> str:
     return f"{tier} reach · {count}"
 
 
-_MAX_ENRICHED_DOMAINS = 15
+# Sites checked per run. Two buyer questions per persona usually surface 20
+# to 30 usable sites after filtering (one each gave 10 to 15); a run left
+# with fewer than the target searches one more question per persona, once,
+# and anything past the cap is dropped, most-surfaced kept.
+_MAX_ENRICHED_DOMAINS = 30
+_TARGET_DOMAINS = 20
+_SEARCHES_PER_PERSONA = 2
 _MAX_PAGES_CHECKED_PER_DOMAIN = 3
 
 
@@ -483,14 +491,21 @@ class _Asked(NamedTuple):
     persona_id: str
 
 
-def _questions_to_search(personas: list[PersonaIn], prompts: dict[str, list[str]]) -> list[_Asked]:
-    """(persona title, question, id) — one buyer question per persona, rotating
-    through the prompt list by persona position: prompts generated across
-    several categories are concatenated per persona, so always taking [0]
-    searched only the first category. Deterministic: the same personas/prompts
-    search the same questions."""
+def _questions_to_search(
+    personas: list[PersonaIn], prompts: dict[str, list[str]], *, per_persona: int = 1, start: int = 0,
+) -> list[_Asked]:
+    """(persona title, question, id) — the persona's questions start..start+per_persona,
+    rotating through its prompt list from the persona's position: prompts
+    generated across several categories are concatenated per persona, so always
+    starting at [0] searched only the first category. A question is never
+    searched twice: a persona with fewer prompts gets fewer searches.
+    Deterministic: the same personas/prompts search the same questions."""
     with_prompts = [p for p in personas if prompts.get(p.id)]
-    return [_Asked(p.title, prompts[p.id][i % len(prompts[p.id])], p.id) for i, p in enumerate(with_prompts)]
+    return [
+        _Asked(p.title, prompts[p.id][(i + k) % len(prompts[p.id])], p.id)
+        for k in range(start, start + per_persona)
+        for i, p in enumerate(with_prompts) if k < len(prompts[p.id])
+    ]
 
 
 def _screen_searches(
@@ -922,6 +937,37 @@ def _coverage_note(
     return " ".join(notes) or None
 
 
+def _domains(hits: list[dict]) -> set[str]:
+    return {d for h in hits if (d := sq.host_of(h.get("url", "")))}
+
+
+async def _top_up(hits, asked, responses, screened, search, *, personas, prompts, industry, market, api_key, model):
+    """One more question per persona, searched once, when the first round left
+    fewer than _TARGET_DOMAINS usable sites. Screening reruns over every search
+    (deterministic, and attribution needs the whole list); the relevance filter
+    judges only sites it hasn't seen, so a site it dropped stays dropped and one
+    it kept stays kept. A failed top-up keeps the first round's results."""
+    extra = _questions_to_search(personas, prompts, per_persona=1, start=_SEARCHES_PER_PERSONA)
+    first = screened(responses, asked)
+    if not extra:
+        return (hits, *first[1:], asked)
+    try:
+        more = await search([a[1] for a in extra])
+    except Exception:
+        logger.warning("source top-up search failed; keeping the first round's %d sites", len(_domains(hits)))
+        return (hits, *first[1:], asked)
+    asked = [*asked, *extra]
+    all_hits, query_log, queries, errored = screened([*responses, *more], asked)
+    judged, kept = _domains(first[0]), _domains(hits)
+    unseen = [h for h in all_hits if sq.host_of(h.get("url", "")) not in judged]
+    newly_kept = _domains(await _filter_relevant(
+        unseen, industry=industry, market=market, questions=[a[1] for a in asked], api_key=api_key, model=model,
+    ))
+    hits = [h for h in all_hits if sq.host_of(h.get("url", "")) in kept | newly_kept]
+    logger.info("source top-up: %d more questions, %d -> %d sites", len(extra), len(kept), len(_domains(hits)))
+    return hits, query_log, queries, errored, asked
+
+
 async def run_grounding(
     *,
     api_key: str,
@@ -940,20 +986,17 @@ async def run_grounding(
     empty or failed stage means for the client."""
     settings = get_settings()
 
-    asked = _questions_to_search(personas, prompts)
+    asked = _questions_to_search(personas, prompts, per_persona=_SEARCHES_PER_PERSONA)
     if not asked:
         return empty_sources("No buyer questions to search, so no sources were researched.")
-    questions = [a[1] for a in asked]
+    # Standard tier: the fast tier rewrote even a single question into
+    # keywords and dropped the market in 8 of 48 live searches; the
+    # standard tier kept it in 48 of 48. About 2k tokens a search, a
+    # few cents a run; the per-search fee is the same on either tier.
+    search = lambda qs: _search_each(qs, market, api_key=api_key, model=settings.anthropic_model)  # noqa: E731
 
     try:
-        responses = await _search_each(
-            questions, market, api_key=api_key,
-            # Standard tier: the fast tier rewrote even a single question into
-            # keywords and dropped the market in 8 of 48 live searches; the
-            # standard tier kept it in 48 of 48. About 2k tokens a search, a
-            # few cents a run; the per-search fee is the same on either tier.
-            model=settings.anthropic_model,
-        )
+        responses = await search([a[1] for a in asked])
     except Exception:
         logger.exception("grounding search failed, returning empty sources")
         return empty_sources("The source search failed, so no sources are shown for this run.")
@@ -963,18 +1006,28 @@ async def run_grounding(
     # the sentence, and a disney-named domain is about the brand.
     brand_names = [brand, *(brand_match_names or []), *(brand_context_names or [])]
     context = BrandContext.of(brand_context_names, category_terms)
-    hits, query_log, queries, errored = _screen_searches(responses, asked, market, brand, competitors, brand_names)
     entity_names = brand_names + [n for c in competitors for n in (c.name, *c.match_names)]
-    hits = _drop_entity_sites(hits, entity_names)
+
+    def screened(responses: list, asked: list[_Asked]):
+        hits, query_log, queries, errored = _screen_searches(responses, asked, market, brand, competitors, brand_names)
+        return _drop_entity_sites(hits, entity_names), query_log, queries, errored
+
+    hits, query_log, queries, errored = screened(responses, asked)
     hits = await _filter_relevant(
-        hits, industry=industry, market=market, questions=questions,
+        hits, industry=industry, market=market, questions=[a[1] for a in asked],
         api_key=api_key, model=settings.anthropic_fast_model,
     )
+    if len(_domains(hits)) < _TARGET_DOMAINS:
+        hits, query_log, queries, errored, asked = await _top_up(
+            hits, asked, responses, screened, search,
+            personas=personas, prompts=prompts, industry=industry, market=market,
+            api_key=api_key, model=settings.anthropic_fast_model,
+        )
     classified = _classify(hits)
 
-    # Capped to the most-cited domains — an uncapped list caused a real
-    # stop_reason=max_tokens truncation (24 domains blew through 2048 tokens
-    # before finishing even one entry, returning {}).
+    # Capped to the most-cited domains (_MAX_ENRICHED_DOMAINS). An uncapped
+    # list once truncated at a 2048-token ceiling; structured calls now stream
+    # under a 32k one, so the cap is about cost and the page reads it drives.
     domain_counts = {c.domain: c.count for c in classified.citations}
     top_domains = sorted(classified.domain_titles.items(), key=lambda kv: -domain_counts.get(kv[0], 0))
     enrichment = await _enrich_sources(
@@ -1002,6 +1055,10 @@ async def run_grounding(
         if domain not in kept_domains:
             logger.info("dropping %s: origin=%s", domain, enrichment.get(domain, {}).get("origin", "unclassified"))
 
+    # Free (our fetcher, no model) and independent of the page reads, so it
+    # runs alongside them; communities aren't in the sitelist.
+    ads_check = asyncio.create_task(ads_txt.check([d for d in kept_domains if not _is_community(d)]))
+
     count_brand = lambda text: count_brand_mentions(text, brand, brand_match_names, context=context)  # noqa: E731
     # The brand as written on a page (same matcher), for the deep link.
     brand_texts = lambda text: [  # noqa: E731
@@ -1016,6 +1073,7 @@ async def run_grounding(
         max_content_tokens=settings.web_fetch_max_content_tokens,
     )
     if fetched is None:
+        ads_check.cancel()
         return empty_sources("Source links couldn't be checked this run, so none are shown.", query_log)
     ranked, checks = fetched
     vendor_pages = {
@@ -1043,8 +1101,13 @@ async def run_grounding(
         coverage_note=_coverage_note(asked, query_log, queries, errored, measured.source_intel, measured.unreadable),
     )
     use_inventory = settings.sitelist_inventory and inventory.applies_to(market) and bool(inventory.load_sites())
+    try:
+        ads = await ads_check
+    except Exception:  # check() never raises; fail open on enrichment all the same
+        logger.exception("ads.txt check failed")
+        ads = {}
     sitelist = _build_sitelist(
         measured.sitelist_publishers, measured.reach_by_domain, len(asked), use_inventory=use_inventory,
-        persona_ids=measured.persona_ids_by_domain,
+        persona_ids=measured.persona_ids_by_domain, ads=ads,
     )
     return sources, sitelist

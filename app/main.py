@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
 from contextlib import asynccontextmanager
 
@@ -15,6 +16,7 @@ from app.routes.categories import router as categories_router
 from app.routes.detect import router as detect_router
 from app.routes.personas import router as personas_router
 from app.routes.prompts import router as prompts_router
+from app.routes.reports import router as reports_router
 from app.services.anthropic_client import close_clients
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -34,6 +36,12 @@ async def _refund_lost_jobs_loop(interval_seconds: int = 300) -> None:
                 logger.warning("refunded %d use(s) for jobs that were lost", refunded)
         except Exception:  # noqa: BLE001 - keep sweeping
             logger.exception("refund sweep failed")
+        try:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=get_settings().report_ttl_days)
+            if deleted := await get_code_store().delete_reports_before(cutoff.isoformat()):
+                logger.info("deleted %d saved report(s) past their retention", deleted)
+        except Exception:  # noqa: BLE001 - keep sweeping
+            logger.exception("report cleanup failed")
         await asyncio.sleep(interval_seconds)
 
 
@@ -71,6 +79,7 @@ app.include_router(detect_router)
 app.include_router(personas_router)
 app.include_router(prompts_router)
 app.include_router(analysis_router)
+app.include_router(reports_router)
 app.include_router(admin_router)
 
 

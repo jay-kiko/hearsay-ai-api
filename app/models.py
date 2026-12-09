@@ -492,15 +492,6 @@ class CompetitorDiagnosis(CamelModel):
     gaps: list[str]
 
 
-class Opportunity(CamelModel):
-    title: str
-    type: str  # "Critical gap" | "Source gap" | "Competitive" | "Keyword gap" | "Community" | ...
-    impact: Literal["High", "Medium", "Low"]
-    effort: Literal["High", "Medium", "Low"]
-    detail: str
-    action: str
-
-
 class RadarCategory(CamelModel):
     name: str
     score: int
@@ -620,6 +611,10 @@ class SitelistEntry(CamelModel):
     cpm_min: float | None = None
     cpm_max: float | None = None
     bid_requests: int | None = None
+    # Measured from the site's ads.txt (ads_txt.py): "sells" lists ad systems
+    # authorised to sell it, "none" has no file, "unknown" couldn't be read.
+    ads_txt: Literal["sells", "none", "unknown"] | None = None
+    sellers: list[str] = Field(default_factory=list)
 
 
 # ── Actions (app.services.actions) ───────────────────────────────────
@@ -699,14 +694,40 @@ class MediaSite(CamelModel):
     bid_requests: int
 
 
+class ProgrammaticSite(CamelModel):
+    """A surfaced site outside the DSP inventory whose ads.txt lists sellers:
+    buyable through those exchanges, rates unknown."""
+
+    domain: str
+    questions: int
+    persona_ids: list[str]
+    sellers: list[str]
+
+
 class MediaPlan(CamelModel):
-    # False outside the markets the DSP inventory covers (Singapore today).
+    # Always true since ads.txt works in every market; kept so a client can
+    # tell a plan from an older report's absent one.
     available: bool
+    # In the DSP inventory: rates, formats and volume from the export.
     sites: list[MediaSite] = Field(default_factory=list)
-    # Surfaced sites not in the inventory: bought direct, or reached by outreach.
-    not_in_inventory: list[str] = Field(default_factory=list)
+    # Not in it, but its ads.txt lists sellers.
+    programmatic: list[ProgrammaticSite] = Field(default_factory=list)
+    # No ads.txt: bought direct, or reached by outreach.
+    not_programmatic: list[str] = Field(default_factory=list)
+    # ads.txt couldn't be read (blocked, timed out): not counted as either.
+    unchecked: list[str] = Field(default_factory=list)
     inventory_as_of: str | None = None
+    # Set outside the markets the DSP inventory covers (Singapore today).
+    inventory_note: str | None = None
     note: str | None = None
+
+
+class PersonaTopics(CamelModel):
+    """Contextual targeting topics for one persona: model-suggested, labelled
+    as such, screened for brand and competitor names."""
+
+    persona_id: str
+    topics: list[str]
 
 
 class ActionsBrief(CamelModel):
@@ -723,6 +744,11 @@ class ActionsBrief(CamelModel):
     strongest: list[str]
     actions: list[ActionItem]
     media: MediaPlan
+    # One-line summary; generated (and checked) when `verdict_generated`.
+    verdict: str = ""
+    verdict_generated: bool = False
+    # Only when the media plan is available: they're for contextual buys.
+    topics: list[PersonaTopics] = Field(default_factory=list)
 
 
 class AnalysisComplete(CamelModel):
@@ -732,11 +758,10 @@ class AnalysisComplete(CamelModel):
     sitelist: list[SitelistEntry]
     score_breakdown: list[ScoreComponent]
     competitor_diagnosis: CompetitorDiagnosis
-    opportunities: list[Opportunity]
     radar: list[RadarCategory]
     headline: HeadlineBreakdown | None = None
     actions: ActionsBrief | None = None
-    # Set when diagnosis/opportunities/radar are empty because the insights step
+    # Set when the diagnosis, radar and Actions wording are missing because the insights step
     # failed or ran out of time, so the client can say so instead of showing
     # empty tabs.
     insights_note: str | None = None
@@ -766,6 +791,43 @@ class PromptAnswers(CamelModel):
 class PersonaAnswers(CamelModel):
     persona_id: str
     prompts: list[PromptAnswers]
+
+
+# ── Saved reports (app.reports, CodeStore.save_report) ───────────────
+# A finished job is saved under the access code that paid for it, so a code
+# with no runs left can still open its past reports. Kept REPORT_TTL_DAYS.
+
+class ReportSummary(CamelModel):
+    job_id: str
+    created_at: str
+    brand: str
+    industry: str
+    market: str | None = None
+    personas: int
+    visibility_score: int
+
+
+class StoredReport(CamelModel):
+    job_id: str
+    created_at: str
+    brand: str
+    industry: str
+    market: str | None = None
+    competitors: list[Competitor]
+    personas: list[PersonaIn]
+    persona_results: dict[str, PersonaResult]
+    result: AnalysisComplete
+    # Every answer's text, which the result leaves out (AnswerSample.parts).
+    answers: dict[str, PersonaAnswers]
+
+
+class ReportsRequest(CamelModel):
+    access_code: AccessCode
+
+
+class OpenReportRequest(CamelModel):
+    access_code: AccessCode
+    job_id: Annotated[str, StringConstraints(min_length=1, max_length=64)]
 
 
 class JobSnapshot(CamelModel):

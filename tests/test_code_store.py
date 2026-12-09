@@ -92,3 +92,32 @@ async def test_a_half_finished_outcome_migration_is_completed_on_the_next_boot(t
     await s.connect()
     assert await s.refund_stale(older_than_seconds=-1) == 1
     await s.close()
+
+
+def _summary(job_id, created_at="2026-12-09T00:00:00+00:00", brand="Acme"):
+    from app.models import ReportSummary
+    return ReportSummary(job_id=job_id, created_at=created_at, brand=brand, industry="i", market="Singapore",
+                         personas=4, visibility_score=58)
+
+
+async def test_reports_are_filed_under_the_code_that_paid_and_opened_only_with_it(store):
+    mine, other = await store.mint(2, uses=1)
+    await store.redeem(mine, "j1")
+    await store.redeem(other, "j2")
+    assert await store.save_report(_summary("j1"), b"body-1")
+    assert await store.save_report(_summary("j2", brand="Other"), b"body-2")
+    assert not await store.save_report(_summary("j_unredeemed"), b"x")  # nothing to file it under
+    assert [r.job_id for r in await store.list_reports(mine)] == ["j1"]
+    assert await store.report_body("j1", mine) == b"body-1"
+    assert await store.report_body("j2", mine) is None
+    # Still listed once the code has no runs left.
+    assert await store.status(mine) == "exhausted" and await store.list_reports(mine)
+
+
+async def test_reports_past_retention_are_deleted(store):
+    [code] = await store.mint(1, uses=2)
+    for job, when in (("old", "2026-10-01T00:00:00+00:00"), ("new", "2026-12-01T00:00:00+00:00")):
+        await store.redeem(code, job)
+        await store.save_report(_summary(job, created_at=when), b"x")
+    assert await store.delete_reports_before("2026-11-09T00:00:00+00:00") == 1
+    assert [r.job_id for r in await store.list_reports(code)] == ["new"]

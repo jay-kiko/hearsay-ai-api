@@ -85,8 +85,26 @@ ORIGINS = {"reddit.com": "independent", "momblog.example": "independent", "deadb
            "cruisedeals.example": "affiliate", "brandlookup.example": "independent"}
 
 
+@pytest.fixture(autouse=True)
+def no_ads_txt_fetch(monkeypatch):
+    """Never the network: every site's ads.txt reads as listing Google."""
+    async def fake(domains, **_):
+        return {d: grounding.ads_txt.AdsTxt("sells", ["Google"]) for d in domains}
+    monkeypatch.setattr(grounding.ads_txt, "check", fake)
+
+
+async def test_the_sitelist_carries_each_sites_ads_txt(calls):
+    _, sitelist = await _run()
+    assert sitelist and all(e.ads_txt == "sells" and e.sellers == ["Google"] for e in sitelist)
+
+
 @pytest.fixture
 def calls(monkeypatch):
+    # The fake search answers per question (kids clubs vs couples), so these
+    # tests search one question per persona with no top-up; the search-count
+    # tests below set their own.
+    monkeypatch.setattr(grounding, "_SEARCHES_PER_PERSONA", 1)
+    monkeypatch.setattr(grounding, "_TARGET_DOMAINS", 0)
     seen = {"search": [], "filter_user": None, "filter_system": None, "web_fetch": [], "web_fetch_pages": {},
             "page_kinds": {}, "page_kind_user": None}
 
@@ -133,9 +151,9 @@ async def _run(market="Singapore"):
 
 # ── the search itself is brand-free ──────────────────────────────────
 
-async def test_search_sends_one_question_per_persona_and_never_the_brand(calls):
+async def test_search_sends_each_question_in_its_own_call_and_never_the_brand(calls):
     await _run()
-    # One call per persona's question, each limited to that one search.
+    # One call per question, each limited to that one search.
     assert [kw["user"] for kw in calls["search"]] == [PROMPTS["p1"][0], PROMPTS["p2"][0]]
     assert all(kw["max_uses"] == 1 for kw in calls["search"])
     for kw in calls["search"]:
@@ -388,6 +406,87 @@ def test_prompt_writer_receives_persona_description():
     assert "Planning a first family cruise" in text
 
 
+def test_each_persona_searches_its_next_questions_and_never_one_twice():
+    personas = PERSONAS + [PersonaIn(id="p3", title="Solo", role="r", pains="x", criteria="y")]
+    prompts = {"p1": ["a1", "a2", "a3"], "p2": ["b1", "b2", "b3"], "p3": ["c1"]}
+    first = grounding._questions_to_search(personas, prompts, per_persona=2)
+    # Rotating from each persona's position, so later categories get searched.
+    assert [a.question for a in first] == ["a1", "b2", "c1", "a2", "b3"]
+    extra = grounding._questions_to_search(personas, prompts, per_persona=1, start=2)
+    assert [a.question for a in extra] == ["a3", "b1"]  # p3 has no third question
+    assert grounding._questions_to_search(personas, prompts, per_persona=1, start=3) == []
+
+
+def _site_search(seen, per_question=3, fail_top_up=False):
+    """Each question returns `per_question` sites of its own, so the site count
+    is predictable: 2 personas x 2 questions x 3 = 12, under the target."""
+    async def fake(**kw):
+        seen["search"].append(kw["user"])
+        if fail_top_up and len(seen["search"]) > 4:
+            raise RuntimeError("down")
+        n = len(seen["search"])
+        return SimpleNamespace(content=[
+            _search(f"s{n}", kw["user"]),
+            _results(f"s{n}", *[(f"https://site{n}-{k}.example/guide", "Guide") for k in range(per_question)]),
+        ])
+    return fake
+
+
+async def _run_counted(monkeypatch, *, per_question=3, fail_top_up=False, drop=()):
+    seen = {"search": [], "filtered": []}
+    prompts = {"p1": ["a1", "a2", "a3", "a4"], "p2": ["b1", "b2", "b3"]}
+
+    async def fake_structured(*, tool_name, user, **_):
+        if tool_name == grounding._FILTER_TOOL_NAME:
+            domains = [line[2:].split(":")[0] for line in user.splitlines() if line.startswith("- site")]
+            seen["filtered"].append(domains)
+            return {"relevantDomains": [d for d in domains if d not in drop]}
+        domains = [line[2:].split(":")[0] for line in user.splitlines() if line.startswith("- site")]
+        seen["enriched"] = domains
+        return {"sources": [{"domain": d, "type": "Blog", "keywords": [], "origin": "independent"} for d in domains]}
+
+    monkeypatch.setattr(grounding, "call_web_search", _site_search(seen, per_question, fail_top_up))
+    monkeypatch.setattr(grounding, "call_structured", fake_structured)
+    monkeypatch.setattr(grounding.sq, "check_pages", lambda urls, **_: _alive(urls))
+    sources, _ = await grounding.run_grounding(
+        api_key="k", brand=BRAND, industry="Cruises", competitors=COMPETITORS, brand_match_names=ALIASES,
+        personas=PERSONAS, prompts=prompts,
+    )
+    return seen, sources
+
+
+async def _alive(urls):
+    return {u: sq.PageCheck(alive=True, text="A guide.") for u in urls}
+
+
+async def test_a_thin_first_round_tops_up_once_with_each_personas_next_question(monkeypatch):
+    seen, sources = await _run_counted(monkeypatch, drop={"site1-0.example"})
+    assert seen["search"] == ["a1", "b2", "a2", "b3", "a3", "b1"]  # 4, then one more each; never a4
+    # The filter judges only sites it hasn't seen: a dropped one stays dropped.
+    assert len(seen["filtered"]) == 2 and not set(seen["filtered"][0]) & set(seen["filtered"][1])
+    domains = {s.domain for s in sources.source_intel}
+    assert len(domains) == 17 and "site1-0.example" not in domains
+    assert {q.question for q in sources.queries} == {"a1", "a2", "a3", "b1", "b2", "b3"}
+    assert all(s.influence.endswith("of 6 buyer questions") for s in sources.source_intel)
+
+
+async def test_no_top_up_when_the_first_round_reaches_the_target(monkeypatch):
+    seen, sources = await _run_counted(monkeypatch, per_question=6)  # 4 x 6 = 24 sites
+    assert seen["search"] == ["a1", "b2", "a2", "b3"] and len(seen["filtered"]) == 1
+
+
+async def test_a_failed_top_up_keeps_the_first_round(monkeypatch):
+    seen, sources = await _run_counted(monkeypatch, fail_top_up=True)
+    assert len(sources.source_intel) == 12
+    assert {q.question for q in sources.queries} == {"a1", "a2", "b2", "b3"}
+
+
+async def test_at_most_thirty_sites_are_checked(monkeypatch):
+    seen, sources = await _run_counted(monkeypatch, per_question=8)  # 4 x 8 = 32 sites
+    assert len(seen["enriched"]) == grounding._MAX_ENRICHED_DOMAINS == 30
+    assert len(sources.source_intel) == 30
+
+
 async def test_question_choice_rotates_so_later_categories_get_searched(calls):
     prompts = {"p1": ["cat A for p1", "cat B for p1"], "p2": ["cat A for p2", "cat B for p2"]}
     await grounding.run_grounding(api_key="k", brand=BRAND, industry="Cruises", competitors=COMPETITORS,
@@ -562,9 +661,15 @@ def test_front_pages_are_never_source_links():
         assert not sq.is_homepage(url), url
 
 
-async def test_singapore_sitelist_has_no_inventory_unless_turned_on(calls, monkeypatch):
-    fields = {"inventory": ["Banner"], "cpm": "1.00 - 2.00", "availability": "1 web bid requests", "buyable": True}
+async def test_singapore_sitelist_has_inventory_only_when_turned_on(calls, monkeypatch):
+    fields = {"inventory": ["Banner"], "cpm": "1.00 - 2.00", "availability": "1 web bid requests", "buyable": True,
+              "formats": ["Banner"], "cpmMin": 1.0, "cpmMax": 2.0, "bidRequests": 1}
     monkeypatch.setattr(grounding.inventory, "sitelist_fields", lambda domain: fields)
     monkeypatch.setattr(grounding.inventory, "load_sites", lambda: {"x": {}})
+    settings = grounding.get_settings()
+    monkeypatch.setattr(settings, "sitelist_inventory", False)
     _, sitelist = await _run(market="Singapore")
     assert sitelist and not any(e.buyable for e in sitelist) and all(e.cpm == "—" for e in sitelist)
+    monkeypatch.setattr(settings, "sitelist_inventory", True)
+    _, sitelist = await _run(market="Singapore")
+    assert all(e.buyable and e.cpm_min == 1.0 for e in sitelist)

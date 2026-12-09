@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timezone
 
 from app.code_store import get_code_store
 from app.config import get_settings
@@ -23,9 +24,11 @@ from app.models import (
     PersonaEvent,
     PersonaIn,
     PersonaResult,
+    ReportSummary,
 )
+from app import reports
 from app.services import aggregation
-from app.services.actions import build_actions
+from app.services.actions import apply_generated, build_actions, generation_input
 from app.services.grounding import empty_sources, run_grounding
 from app.services.anthropic_client import job_id_var
 from app.services.insights_gen import generate_insights
@@ -88,6 +91,27 @@ async def _stop(task: asyncio.Task) -> None:
     exception it already raised is retrieved rather than logged as lost."""
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+async def _save_report(job_store: JobStore, job_id: str, request: AnalysisRequest, complete: AnalysisComplete) -> None:
+    """Keeps the finished run under its access code (app.reports), so it can be
+    reopened after the in-memory job expires, even once the code has no runs
+    left. Fails open: the client already has the result."""
+    job = job_store.get(job_id)
+    if job is None:
+        return
+    try:
+        created_at = datetime.now(timezone.utc).isoformat()
+        report = reports.build(job, request, created_at)
+        summary = ReportSummary(
+            job_id=job_id, created_at=created_at, brand=request.brand, industry=request.industry,
+            market=request.market, personas=len(report.persona_results),
+            visibility_score=complete.overview.visibility_score,
+        )
+        if not await get_code_store().save_report(summary, reports.pack(report)):
+            logger.warning("job %s: no redemption to save its report under", job_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("could not save the report for job %s", job_id)
 
 
 async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, anthropic_api_key: str) -> None:
@@ -206,7 +230,7 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
         insights_started = time.monotonic()
         insights_note = None
         try:
-            competitor_diagnosis, opportunities, radar = await asyncio.wait_for(
+            competitor_diagnosis, radar, wording = await asyncio.wait_for(
                 generate_insights(
                     api_key=anthropic_api_key,
                     brand=request.brand,
@@ -219,19 +243,30 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
                     results=results,
                     products=products,
                     sources=sources,
+                    actions=generation_input(actions, results, request.personas) if actions else None,
                 ),
                 timeout=settings.insights_deadline_seconds,
             )
         except TimeoutError:
             logger.error("job %s: insights passed its %.0fs deadline, completing without them",
                          job_id, settings.insights_deadline_seconds)
-            competitor_diagnosis, opportunities, radar = CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], []
+            competitor_diagnosis, radar, wording = CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], None
             insights_note = "The recommendations took too long this run, so they're left out. Your scores and answers are complete."
         if insights_note is None and not (
-            opportunities or radar or competitor_diagnosis.rival_wins or competitor_diagnosis.brand_wins
+            wording or radar or competitor_diagnosis.rival_wins or competitor_diagnosis.brand_wins
             or competitor_diagnosis.gaps
         ):
             insights_note = "The recommendations couldn't be generated this run. Your scores and answers are complete."
+        if actions is not None:
+            # Each generated piece is kept only if it passes its checks; the
+            # rest keep their plain fallback. Fails open like the brief itself.
+            try:
+                actions = apply_generated(
+                    actions, wording, results=results, brand=request.brand, competitors=request.competitors,
+                    brand_match_names=brand_match_names, context=context,
+                )
+            except Exception:
+                logger.exception("job %s: checking the Actions wording failed, keeping the fallback", job_id)
         logger.info("job %s: insights %s in %.1fs; job total %.1fs", job_id,
                     "left out" if insights_note else "finished", time.monotonic() - insights_started,
                     time.monotonic() - started)
@@ -243,7 +278,6 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
             sitelist=sitelist,
             score_breakdown=score_breakdown,
             competitor_diagnosis=competitor_diagnosis,
-            opportunities=opportunities,
             radar=radar,
             headline=headline,
             actions=actions,
@@ -254,6 +288,7 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
             await get_code_store().finish(job_id)
         except Exception:  # noqa: BLE001 - the client already has the result
             logger.exception("could not mark job %s finished", job_id)
+        await _save_report(job_store, job_id, request, complete)
     except Exception as exc:  # noqa: BLE001 - last-resort guard so the SSE stream always terminates
         logger.exception("job %s failed", job_id)
         await _fail(job_store, job_id, user_facing_error(exc))

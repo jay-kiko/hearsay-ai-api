@@ -144,3 +144,52 @@ def test_every_answer_is_kept_but_only_served_on_request(client, monkeypatch):
     assert texts == ["Try Acme", "Rival is best."]
     assert client.get(f"/api/analysis/{job.job_id}/answers", params={"persona": "nope"}).status_code == 404
     assert client.get("/api/analysis/j_missing/answers", params={"persona": "p1"}).status_code == 404
+
+
+def test_saved_reports_open_with_a_used_up_code_but_never_another_codes(client):
+    from app import reports
+    from app.models import ReportSummary
+
+    store = code_store_module.get_code_store()
+    mine, other, revoked = (_mint(client, 1) for _ in range(3))
+    client.portal.call(store.redeem, mine, "j1")
+    client.portal.call(store.redeem, revoked, "j3")
+    report = _stored_report("j1")
+    for job, code in (("j1", mine), ("j3", revoked)):
+        summary = ReportSummary(job_id=job, created_at=report.created_at, brand="Acme", industry="i", personas=1,
+                                visibility_score=40)
+        client.portal.call(store.save_report, summary, reports.pack(report))
+    client.portal.call(store.revoke, revoked)
+
+    listed = client.post("/api/reports", json={"accessCode": mine})
+    assert listed.status_code == 200 and [r["jobId"] for r in listed.json()] == ["j1"]  # code has 0 runs left
+    opened = client.post("/api/reports/open", json={"accessCode": mine, "jobId": "j1"}).json()
+    assert opened["brand"] == "Acme" and opened["answers"]["p1"]["prompts"][0]["answers"][0]["parts"][0]["text"] == "Try "
+    assert client.post("/api/reports/open", json={"accessCode": other, "jobId": "j1"}).status_code == 404
+    assert client.post("/api/reports", json={"accessCode": revoked}).status_code == 403
+    assert client.post("/api/reports", json={"accessCode": "NOPE-NOPE"}).status_code == 404
+
+
+def _stored_report(job_id):
+    from app.models import (AnalysisComplete, AnswerSample, CompetitorDiagnosis, Overview, PersonaAnswers, PersonaExchange,
+                            PersonaIn, PersonaResult, PromptAnswers, AnswerOut, ResponsePart, Sentiment, Sources,
+                            StoredReport)
+    parts = [ResponsePart(text="Try ", kind="normal"), ResponsePart(text="Acme", kind="brand", name="Acme")]
+    sample = AnswerSample(mentioned=True, sentiment=Sentiment.positive, rank=1, vis=100, names=["Acme"], parts=parts)
+    exchange = PersonaExchange(prompt="q?", mentioned=True, sentiment=Sentiment.positive, rank=1, vis=100,
+                               quote="Try Acme", parts=parts, samples=[sample])
+    result = PersonaResult(prompt="q?", mentioned=True, sentiment=Sentiment.positive, vis=100, rank=1, quote="Try Acme",
+                           parts=parts, exchanges=[exchange], opportunity="Defend")
+    complete = AnalysisComplete(
+        overview=Overview(visibility_score=40, mentioned=1, total=1, mention_rate=1.0, avg_sentiment=Sentiment.positive,
+                          top_competitor=None),
+        products=[], sources=Sources(citations=[], publishers=[], communities=[]), sitelist=[], score_breakdown=[],
+        competitor_diagnosis=CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), radar=[],
+    )
+    return StoredReport(
+        job_id=job_id, created_at="2026-12-09T00:00:00+00:00", brand="Acme", industry="i", competitors=[],
+        personas=[PersonaIn(id="p1", title="T", role="r", pains="p", criteria="c")], persona_results={"p1": result},
+        result=complete,
+        answers={"p1": PersonaAnswers(persona_id="p1", prompts=[PromptAnswers(prompt="q?", answers=[
+            AnswerOut(mentioned=True, sentiment=Sentiment.positive, rank=1, names=["Acme"], parts=parts)])])},
+    )
