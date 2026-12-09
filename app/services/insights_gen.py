@@ -16,7 +16,8 @@ them, and fails open (empty results) rather than sinking the job.
 
 Actions are chosen and counted by app.services.actions before this call; it
 only words them (a statement and label per gap, the phrases the leader is
-credited with, a verdict, contextual topics), and actions.apply_generated
+credited with, the topic of a page covering the questions it wins, a verdict,
+contextual topics), and actions.apply_generated
 keeps each piece only if it passes its checks.
 """
 from __future__ import annotations
@@ -105,8 +106,13 @@ _ACTIONS_PROPERTY = {
                     "credited": {"type": "array", "items": {"type": "string"}, "description": (
                         "Up to 3 phrases, at most 6 words each, copied exactly from the answers given, that the "
                         "leader is praised for in the same sentence. No brand names in the phrase.")},
+                    "pageTopic": {"type": "string", "description": (
+                        "At most 10 words. The subject of one page on the brand's own site that would answer "
+                        "every question in questionsLeaderWins, e.g. 'Running payroll for a first "
+                        "hire'. A subject in the buyers' own terms, not a question, headline or promise. "
+                        "No brand names, no numbers.")},
                 },
-                "required": ["id", "label", "statement", "credited"],
+                "required": ["id", "label", "statement", "credited", "pageTopic"],
             },
         },
         "verdict": {"type": "string", "description": (

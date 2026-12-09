@@ -633,6 +633,16 @@ class GapEvidence(CamelModel):
     parts: list[ResponsePart]
 
 
+class GapQuestion(CamelModel):
+    """A question of the gap persona's that the leader wins: at least one of its
+    answers names the leader and not the brand. Counts over its answers."""
+
+    prompt: str
+    answers: int
+    leader_answers: int
+    brand_answers: int
+
+
 class GapTarget(CamelModel):
     """A source page naming the gap's leader and not the brand."""
 
@@ -669,6 +679,11 @@ class Gap(CamelModel):
     # The leader and the next listed competitor, by answers naming them.
     competitors: list[NamedCount]
     evidence: GapEvidence | None
+    # The questions the AEO page should cover, in prompt order.
+    questions: list[GapQuestion] = Field(default_factory=list)
+    # The subject of that page, written by the model (insights_gen) and kept
+    # only if it passes actions._checked_page_topic; None means the plain title.
+    page_topic: str | None = None
     targets: list[GapTarget]
     # Visibility points this gap adds, closed in half / all of the answers that
     # miss the brand, taken in gap order so they add up to the projection.
@@ -681,6 +696,9 @@ class ActionItem(CamelModel):
     channel: Literal["AEO", "GEO", "Programmatic"]
     title: str
     gap_id: str | None = None
+    # Every gap the action closes, in gap order (gap_id is the first). A GEO
+    # page that names the leader of several gaps is one action, not one each.
+    gap_ids: list[str] = Field(default_factory=list)
     url: str | None = None
 
 

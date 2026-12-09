@@ -153,7 +153,9 @@ def test_plan_has_fixed_wording_in_gap_order():
     sources = Sources(citations=[], publishers=[], communities=[], source_intel=[_source("own.example", ["p2"])])
     brief = build(RESULTS, sources=sources, market="Peru")
     assert [(a.id, a.channel) for a in brief.actions] == [("g1-aeo", "AEO"), ("g1-geo1", "GEO"), ("g2-aeo", "AEO")]
-    assert brief.actions[0].title == "Publish a page that answers: “question 0?”"
+    # A topic, never one buyer's question copied; plain until one is generated.
+    assert brief.actions[0].title == "Publish a page covering the 1 question Rival wins"
+    assert [q.prompt for q in brief.gaps[0].questions] == ["question 0?"]
     assert brief.actions[1].title == "Get named on own.example: own.example guide"
 
 
@@ -269,6 +271,40 @@ def test_credited_phrases_must_be_copied_from_a_leader_sentence():
         "adults-only at night",
     ])).gaps[0]
     assert gap.credited == ["late rooftop bar", "adults-only at night"]
+
+
+def test_a_page_several_gaps_target_is_one_geo_action_closing_all_of_them():
+    # Rival leads both personas; both gaps list the same page naming it.
+    results = {"p1": persona([answer("Rival"), answer("Rival")]), "p2": persona([answer("Rival"), answer("Rival", BRAND)])}
+    sources = Sources(citations=[], publishers=[], communities=[], source_intel=[_source("own.example", ["p2"])])
+    brief = build(results, sources=sources, market="Peru")
+    assert [len(g.targets) for g in brief.gaps] == [1, 1]  # each gap still shows it
+    [geo] = [a for a in brief.actions if a.channel == "GEO"]
+    assert geo.gap_ids == [g.id for g in brief.gaps] and geo.gap_id == brief.gaps[0].id
+
+
+def test_the_page_topic_covers_the_questions_the_leader_wins_with_counts():
+    # p1: question 0 is won by Rival (2 of 2, Acme 0); question 1 is Acme's alone.
+    results = {"p1": persona([answer("Rival"), answer("Rival", "Other")], [answer(BRAND)])}
+    [q] = build(results, market="Kenya").gaps[0].questions
+    assert (q.prompt, q.answers, q.leader_answers, q.brand_answers) == ("question 0?", 2, 2, 0)
+
+
+def test_a_page_topic_titles_the_aeo_action_only_if_it_passes():
+    credited = ["late rooftop bar"]
+    ok = apply(gap_entry(credited=credited, pageTopic="late rooftop bars for couples."))
+    assert ok.gaps[0].page_topic == "Late rooftop bars for couples"
+    assert ok.actions[0].title == "Publish a page on: Late rooftop bars for couples"
+    for bad in ("Which rooftop bar is best for couples?",  # a question, not a subject
+                "Rival-style rooftop evenings",            # names a competitor
+                "Acme rooftop evenings",                   # names the brand
+                "Top 5 late rooftop bars",                 # a number nobody counted
+                "Spa weekends and wellness retreats",      # shares no word with the questions or credited phrases
+                "A seamless late rooftop night out",       # stock phrasing
+                " ".join(["rooftop"] * (actions.PAGE_TOPIC_MAX_WORDS + 1))):
+        out = apply(gap_entry(credited=credited, pageTopic=bad))
+        assert out.gaps[0].page_topic is None, bad
+        assert out.actions[0].title == "Publish a page covering the 1 question Rival wins", bad
 
 
 def test_the_verdict_may_only_use_given_numbers():

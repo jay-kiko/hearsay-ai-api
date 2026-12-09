@@ -23,6 +23,7 @@ from app.models import (
     Competitor,
     Gap,
     GapEvidence,
+    GapQuestion,
     GapTarget,
     MediaPlan,
     MediaSite,
@@ -75,6 +76,19 @@ def _evidence(result: PersonaResult, leader: str) -> GapEvidence | None:
             if answer.parts:
                 return GapEvidence(prompt=prompt, parts=answer.parts)
     return None
+
+
+def _questions(result: PersonaResult, leader: str) -> list[GapQuestion]:
+    """The persona's questions with at least one answer naming the leader and
+    not the brand: what one page on the brand's site should cover."""
+    out = []
+    for ex in result.exchanges:
+        answers = aggregation.exchange_answers(ex)
+        if any(not a.mentioned and leader in a.names for a in answers):
+            out.append(GapQuestion(prompt=ex.prompt, answers=len(answers),
+                                   leader_answers=sum(1 for a in answers if leader in a.names),
+                                   brand_answers=sum(1 for a in answers if a.mentioned)))
+    return out
 
 
 def _targets(sources: Sources, persona_id: str, leader: str) -> list[GapTarget]:
@@ -203,17 +217,31 @@ def build_media_plan(sitelist: list[SitelistEntry], market: str | None) -> Media
 # ── Plan ─────────────────────────────────────────────────────────────
 
 def _plan(gaps: list[Gap], media: MediaPlan) -> list[ActionItem]:
-    """Fixed wording, one kind of action per discipline, in gap order. A page
-    answering the question (AEO), getting named where rivals are (GEO), and
-    buying the sites (programmatic: reach only, no projected points)."""
+    """One kind of action per discipline, in gap order. A page on the topic of
+    the questions the leader wins (AEO), getting named where rivals are (GEO),
+    and buying the sites (programmatic: reach only, no projected points).
+
+    The AEO page is a topic, never one buyer's question copied: the gap spans
+    several questions, and answers draw on pages that cover a subject. The
+    topic is the model's checked wording; without one, a plain title."""
     actions: list[ActionItem] = []
+    # Gaps that share a leader draw on the same few pages naming it (3 gaps x
+    # 3 targets listed 4 pages 9 times live), so one action per page, listed
+    # under the first gap that targets it and closing every gap that does.
+    pages: dict[str, ActionItem] = {}
     for gap in gaps:
-        if gap.evidence:
-            actions.append(ActionItem(id=f"{gap.id}-aeo", channel="AEO", gap_id=gap.id,
-                                      title=f"Publish a page that answers: “{gap.evidence.prompt}”"))
-        for n, target in enumerate(gap.targets, 1):
-            actions.append(ActionItem(id=f"{gap.id}-geo{n}", channel="GEO", gap_id=gap.id, url=target.link,
-                                      title=f"Get named on {target.domain}" + (f": {target.title}" if target.title else "")))
+        if n := len(gap.questions):
+            title = (f"Publish a page on: {gap.page_topic}" if gap.page_topic
+                     else f"Publish a page covering the {n} question{'s' if n != 1 else ''} {gap.leader} wins")
+            actions.append(ActionItem(id=f"{gap.id}-aeo", channel="AEO", gap_id=gap.id, gap_ids=[gap.id], title=title))
+        for target in gap.targets:
+            if item := pages.get(target.url):
+                item.gap_ids.append(gap.id)
+                continue
+            pages[target.url] = item = ActionItem(
+                id=f"{gap.id}-geo{len(pages) + 1}", channel="GEO", gap_id=gap.id, gap_ids=[gap.id], url=target.link,
+                title=f"Get named on {target.domain}" + (f": {target.title}" if target.title else ""))
+            actions.append(item)
     if n := len(media.sites) + len(media.programmatic):
         actions.append(ActionItem(id="media", channel="Programmatic",
                                   title=f"Buy placements on the {n} site{'s' if n != 1 else ''} buyers' questions found"))
@@ -267,6 +295,7 @@ def build_actions(
             answers=total, brand_answers=brand_n, leader=leader.name, leader_answers=leader.answers,
             competitors=ranked[:_BAR_COMPETITORS],
             evidence=_evidence(results[pid], leader.name),
+            questions=_questions(results[pid], leader.name),
             targets=_targets(sources, pid, leader.name),
             worth_low=low - low_prev, worth_high=high - high_prev,
         ))
@@ -291,6 +320,7 @@ LABEL_MAX_WORDS = 3
 PHRASE_MAX_WORDS = 6
 VERDICT_MAX_WORDS = 30
 TOPIC_MAX_WORDS = 4
+PAGE_TOPIC_MAX_WORDS = 10
 MAX_PHRASES = 3
 MAX_TOPICS = 4
 # Shared with evals.metrics' screen; the writing rules in CLAUDE.md.
@@ -320,6 +350,7 @@ def generation_input(brief: ActionsBrief, results: dict[str, PersonaResult], per
              "answersNamingLeader": f"{g.leader_answers} of {g.answers}",
              "answersNamingYou": f"{g.brand_answers} of {g.answers}",
              "worthIfClosed": f"{g.worth_low} to {g.worth_high} points",
+             "questionsLeaderWins": [q.prompt for q in g.questions],
              "answersNamingLeaderNotYou": _leader_answers(results[g.persona_id], g.leader)[:_EVIDENCE_ANSWERS]}
             for g in brief.gaps
         ],
@@ -401,6 +432,30 @@ def _checked_phrases(raw: object, leader_texts: list[str], leader: str, names: _
     return kept
 
 
+_WORD = re.compile(r"[a-z0-9]+")
+# Too common to show a topic is about these questions.
+_FILLER = frozenset("about after also best does find from have help into like more most need that than their them "
+                    "they this what when where which while with your good great guide page".split())
+
+
+def _stems(text: str) -> set[str]:
+    """Content words cut to five letters, so "watercolour" meets "watercolor"
+    and "blending" meets "blends"."""
+    return {w[:5] for w in _WORD.findall(text.lower()) if len(w) >= 4 and w not in _FILLER}
+
+
+def _checked_page_topic(text: object, gap: Gap, names: _Names) -> str | None:
+    """A page subject: within its cap, no brand or competitor named, not a
+    question, and sharing a content word with the questions it covers (or the
+    phrases the leader is credited with), so it can't drift to a generic topic."""
+    text = _plain(text, PAGE_TOPIC_MAX_WORDS)
+    if text is None or "?" in text or names.names_any(text) or _numbers(text):
+        return None
+    text = text.rstrip(" .:;")
+    covered = _stems(" ".join([*(q.prompt for q in gap.questions), *gap.credited]))
+    return text[:1].upper() + text[1:] if text and _stems(text) & covered else None
+
+
 def _checked_verdict(text: object, brief: ActionsBrief) -> str | None:
     text = _plain(text, VERDICT_MAX_WORDS)
     if text is None:
@@ -436,12 +491,14 @@ def apply_generated(
         label = _plain(entry.get("label"), LABEL_MAX_WORDS)
         label = label if label and not names.names_any(label) else None
         update: dict = {"credited": _checked_phrases(entry.get("credited"), leader_texts, gap.leader, names)}
+        # Checked against the credited phrases just kept, never the raw reply.
+        update["page_topic"] = _checked_page_topic(entry.get("pageTopic"), gap.model_copy(update=update), names)
         # Statement and label are one voice: both pass, or both stay plain.
         if statement and label:
             update.update(statement=statement, label=label, generated=True)
         gaps.append(gap.model_copy(update=update))
 
-    update = {"gaps": gaps}
+    update = {"gaps": gaps, "actions": _plan(gaps, brief.media)}
     if verdict := _checked_verdict(generated.get("verdict"), brief):
         update.update(verdict=verdict, verdict_generated=True)
     if brief.media.available:

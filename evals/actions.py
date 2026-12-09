@@ -122,6 +122,7 @@ def report(path: str) -> None:
             f"statement words max={max(map(_words, statements), default=0)} | "
             f"repeated openers={sum(n for n in openers.values() if n > 1)} | "
             f"credited kept={kept}/{offered} | verdict generated={brief['verdictGenerated']} | "
+            f"page topics kept={sum(bool(g.get('pageTopic')) for g in gaps)}/{len(gaps)} | "
             f"topics kept={len(topics)}/{offered_topics} | "
             f"stock={sum(any(s in t.lower() for s in STOCK) for t in [*statements, brief['verdict'], *topics])} | "
             f"name leaks in labels/topics={leaks}"
@@ -137,12 +138,15 @@ def report(path: str) -> None:
                   f"targets={[t['domain'] for t in g['targets']]} | evidence={'yes' if g['evidence'] else 'no'}")
             print(f"       label: {g['label']}   statement: {g['statement']}")
             print(f"       credited: {g['credited']}")
+            print(f"       page topic: {g.get('pageTopic')!r}  covers: {[q['prompt'] for q in g.get('questions') or []]}")
             r = raw_gaps.get(g["id"]) or {}
             if not g["generated"] and r:
                 print(f"       REJECTED statement: {r.get('statement')!r} label: {r.get('label')!r}")
             dropped = [p for p in r.get("credited") or [] if p.lower() not in (k.lower() for k in g["credited"])]
             if dropped:
                 print(f"       dropped phrases: {dropped}")
+            if r.get("pageTopic") and not g.get("pageTopic"):
+                print(f"       REJECTED page topic: {r['pageTopic']!r}")
         if raw.get("verdict") and not brief["verdictGenerated"]:
             print(f"    REJECTED verdict: {raw['verdict']!r}")
         for p in brief["topics"]:
