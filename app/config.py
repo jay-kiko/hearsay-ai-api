@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     # live run sat on it for ~6 minutes while others take 30-60s. Past this the
     # job completes without it, and says so (AnalysisComplete.insights_note).
     insights_deadline_seconds: float = 240.0
+    # Relevant publications (app.services.publications): one web-search call
+    # and a formatting call per job, run alongside the personas. Off: no list.
+    publications_enabled: bool = True
+    publications_deadline_seconds: float = 180.0
 
     @property
     def cors_origin_list(self) -> list[str]:

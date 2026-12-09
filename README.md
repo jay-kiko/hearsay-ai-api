@@ -230,6 +230,17 @@ runs alongside the page reads through the same public-address checks, with
 no model call. On past Singapore runs, 7 of 11 running blogs listed sellers
 (0 were in the CSV); 0 of 13 B2B software sites did.
 
+"Where to show up" also lists up to 6 **relevant publications** for direct buys
+(`app/services/publications.py`): titles the market's buyers read, from one
+web-search call per job that names the category, market and personas, never
+the brand or competitors. The list is labelled Suggested; each site is checked
+to load, formats come only from its own advertise / media-kit page, and the run
+adds whether buyers' questions found it and whether answers name it. It runs in
+every market, but is worth most with a country chosen (a note says so
+otherwise). `PUBLICATIONS_ENABLED=false` turns it off; a failed or late
+research (`PUBLICATIONS_DEADLINE_SECONDS`, default 180) leaves the list empty
+with a note and never fails the job.
+
 The inventory **labels** sources; it never decides which pages are sources. When
 a source found by the buyer-question search is in the Singapore inventory, its
 sitelist entry shows real CPM, reach (bid requests) and creative types and is

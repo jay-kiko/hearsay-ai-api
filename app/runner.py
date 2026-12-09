@@ -27,6 +27,7 @@ from app.models import (
     ReportSummary,
 )
 from app import reports
+from app.services import publications
 from app.services import aggregation
 from app.services.actions import apply_generated, build_actions, diagnosis_gaps, generation_input
 from app.services.grounding import empty_sources, run_grounding
@@ -93,6 +94,34 @@ async def _stop(task: asyncio.Task) -> None:
     await asyncio.gather(task, return_exceptions=True)
 
 
+async def _research_publications(request: AnalysisRequest, api_key: str, brand_names: list[str]) -> list | None:
+    settings = get_settings()
+    if not settings.publications_enabled:
+        return []
+    return await publications.research(
+        # Standard tier: it decides which titles a client is told to buy, a
+        # judgement like detect's research, and runs once per job (~$0.05-0.10).
+        api_key=api_key, model=settings.anthropic_model,
+        # Fast tier: it only lists what the research already found.
+        format_model=settings.anthropic_fast_model,
+        industry=request.industry, market=request.market, personas=request.personas,
+        brand=request.brand, competitors=request.competitors,
+        brand_names=[*brand_names, *request.brand_context_names],
+    )
+
+
+async def _publications_result(task: asyncio.Task, job_id: str, deadline: float) -> list | None:
+    """The researched titles, or None when the research failed or ran out of
+    time: enrichment, so the job completes without it (invariant 6)."""
+    try:
+        return await asyncio.wait_for(task, timeout=deadline)
+    except TimeoutError:
+        logger.error("job %s: publications passed their deadline, completing without them", job_id)
+    except Exception:
+        logger.exception("job %s: publications failed, completing without them", job_id)
+    return None
+
+
 async def _save_report(job_store: JobStore, job_id: str, request: AnalysisRequest, complete: AnalysisComplete) -> None:
     """Keeps the finished run under its access code (app.reports), so it can be
     reopened after the in-memory job expires, even once the code has no runs
@@ -132,6 +161,7 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
     )
     if answer_context != request.buyer_context:
         logger.warning("job %s: removed brand/competitor names from the buyer context", job_id)
+    publications_task: asyncio.Task | None = None
 
     try:
         tasks = [
@@ -174,6 +204,9 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
                 market=request.market,
             )
         )
+        # Needs only the category, market and personas, so it runs alongside
+        # everything else and is awaited only for Actions.
+        publications_task = asyncio.create_task(_research_publications(request, anthropic_api_key, brand_match_names))
         try:
             pairs = await asyncio.gather(*tasks)
         except BaseException:
@@ -218,10 +251,11 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
 
         # Deterministic, but enrichment all the same: a bug in it must not
         # throw away a delivered job (invariant 6).
+        publications = await _publications_result(publications_task, job_id, settings.publications_deadline_seconds)
         try:
             actions = build_actions(
                 results=results, personas=request.personas, brand=request.brand, competitors=request.competitors,
-                sources=sources, sitelist=sitelist, market=request.market,
+                sources=sources, sitelist=sitelist, market=request.market, publications=publications,
             )
         except Exception:
             logger.exception("job %s: actions failed, completing without them", job_id)
@@ -294,3 +328,7 @@ async def run_job(job_id: str, request: AnalysisRequest, job_store: JobStore, an
     except Exception as exc:  # noqa: BLE001 - last-resort guard so the SSE stream always terminates
         logger.exception("job %s failed", job_id)
         await _fail(job_store, job_id, user_facing_error(exc))
+    finally:
+        # Never left running past its job (failed, cancelled or done early).
+        if publications_task is not None and not publications_task.done():
+            await _stop(publications_task)

@@ -742,6 +742,29 @@ class ProgrammaticSite(CamelModel):
     sellers: list[str]
 
 
+class Publication(CamelModel):
+    """A title the market's buyers read, for direct buys (app.services.publications).
+    Which titles, kind, language, market, why and persona_ids are a model's
+    research, labelled Suggested; the rest is measured."""
+
+    name: str
+    domain: str
+    kind: str
+    language: str
+    market: str
+    why: str
+    # Suggested: the personas the research says read it.
+    persona_ids: list[str]
+    # Measured: personas whose own buyer questions found the site this run.
+    found_by_persona_ids: list[str] = Field(default_factory=list)
+    # Measured: buyer questions that found it, and answers naming it.
+    questions: int = 0
+    named_in_answers: int = 0
+    # Measured: formats its own advertise page names, and that page.
+    formats: list[str] = Field(default_factory=list)
+    advertise_url: str | None = None
+
+
 class MediaPlan(CamelModel):
     # Always true since ads.txt works in every market; kept so a client can
     # tell a plan from an older report's absent one.
@@ -758,6 +781,9 @@ class MediaPlan(CamelModel):
     # Set outside the markets the DSP inventory covers (Singapore today).
     inventory_note: str | None = None
     note: str | None = None
+    # Direct buys, researched for the market (empty, with a note, on failure).
+    publications: list[Publication] = Field(default_factory=list)
+    publications_note: str | None = None
 
 
 class PersonaTopics(CamelModel):

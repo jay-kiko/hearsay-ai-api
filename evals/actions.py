@@ -131,6 +131,14 @@ def report(path: str) -> None:
         print(f"    media: available={media['available']} sites={[s['domain'] for s in media['sites']]} "
               f"programmatic={[s['domain'] for s in media['programmatic']]} "
               f"not programmatic={media['notProgrammatic']} unchecked={media['unchecked']}")
+        pubs = media.get("publications") or []
+        pub_leaks = [x["name"] for x in pubs if any(n in (x["name"] + " " + x["why"]).lower() for n in names[case["case"]])]
+        print(f"    publications: {len(pubs)} | note={media.get('publicationsNote')!r} | "
+              f"with formats={sum(bool(x['formats']) for x in pubs)} | found by questions={sum(x['questions'] > 0 for x in pubs)} | "
+              f"named in answers={sum(x['namedInAnswers'] > 0 for x in pubs)} | name leaks={pub_leaks}")
+        for x in pubs:
+            print(f"       {x['name']} ({x['domain']}) {x['kind']} · {x['language']} · {x['market']} | "
+                  f"personas={x['personaIds']} found={x['foundByPersonaIds']} | formats={x['formats']} | {x['why']}")
         print(f"    verdict: {brief['verdict']}")
         for g in gaps:
             print(f"    {g['id']} [{g.get('kind', 'named_instead')}] {g['persona']} | "

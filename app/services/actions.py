@@ -32,12 +32,19 @@ from app.models import (
     PersonaResult,
     PersonaTopics,
     ProgrammaticSite,
+    Publication,
     Sentiment,
     SitelistEntry,
     Sources,
 )
 from app.services import aggregation, inventory
-from app.services.scoring import BrandContext, compute_visibility_score, find_mentions, sentence_around
+from app.services.scoring import (
+    BrandContext,
+    compute_visibility_score,
+    count_brand_mentions,
+    find_mentions,
+    sentence_around,
+)
 
 MAX_GAPS = 3
 MAX_TARGETS_PER_GAP = 3
@@ -313,6 +320,34 @@ def build_media_plan(sitelist: list[SitelistEntry], market: str | None) -> Media
     )
 
 
+PUBLICATIONS_NO_MARKET = ("No market was chosen, so these are titles read internationally. Choose a country to "
+                          "get the titles buyers there read, in their languages.")
+PUBLICATIONS_FAILED = "Publications couldn't be researched this run."
+
+
+def publications_for(candidates: list | None, *, sitelist: list[SitelistEntry],
+                     results: dict[str, PersonaResult], market: str | None) -> tuple[list[Publication], str | None]:
+    """The researched titles with what this run measured about each: which
+    personas' own questions found the site, and how many answers name it
+    (the brand matcher, so one definition of "names"). None means the
+    research failed: no list, and a note saying so."""
+    if candidates is None:
+        return [], PUBLICATIONS_FAILED
+    found = {e.name: e for e in sitelist}
+    texts = [t for a in aggregation.all_answers(results) if (t := _text(a))]
+    out = []
+    for c in candidates:
+        entry = found.get(c.domain)
+        out.append(Publication(
+            name=c.name, domain=c.domain, kind=c.kind, language=c.language, market=c.market, why=c.why,
+            persona_ids=c.persona_ids, found_by_persona_ids=list(entry.persona_ids) if entry else [],
+            questions=entry.questions if entry else 0,
+            named_in_answers=sum(1 for t in texts if count_brand_mentions(t, c.name, [c.name])),
+            formats=c.formats, advertise_url=c.advertise_url,
+        ))
+    return out, None if market else PUBLICATIONS_NO_MARKET
+
+
 # ── Plan ─────────────────────────────────────────────────────────────
 
 def _plan(gaps: list[Gap], media: MediaPlan) -> list[ActionItem]:
@@ -363,6 +398,7 @@ def build_actions(
     sources: Sources,
     sitelist: list[SitelistEntry],
     market: str | None,
+    publications: list | None = (),
 ) -> ActionsBrief:
     titles = {p.id: p.title for p in personas}
     today = _score(results, brand, competitors, sources)
@@ -444,6 +480,8 @@ def build_actions(
         low_prev, high_prev = low, high
 
     media = build_media_plan(sitelist, market)
+    pubs, pubs_note = publications_for(publications, sitelist=sitelist, results=results, market=market)
+    media = media.model_copy(update={"publications": pubs, "publications_note": pubs_note})
     return ActionsBrief(
         score=today, projected_low=low_prev, projected_high=high_prev,
         assumed_rank=rank, assumed_sentiment=sentiment,

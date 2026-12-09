@@ -29,6 +29,15 @@ class _Refunds:
         self.finished.append(job_id)
 
 
+@pytest.fixture(autouse=True)
+def no_publication_research(monkeypatch):
+    """Unit tests never call the API: the research returns no titles unless a
+    test sets its own."""
+    async def none(**_):
+        return []
+    monkeypatch.setattr(runner.publications, "research", none)
+
+
 @pytest.fixture
 def store(monkeypatch):
     codes = _Refunds()
@@ -334,3 +343,47 @@ async def test_the_actions_wording_is_checked_before_it_is_delivered(monkeypatch
     gap = brief.gaps[0]
     assert gap.generated and gap.statement == "They hear R in 2 of 2 answers." and gap.credited == ["rooftop bar"]
     assert not brief.verdict_generated  # 99 is not a number it was given
+
+
+async def test_publications_reach_actions_and_a_failed_research_still_delivers(monkeypatch, store):
+    from app.models import CompetitorDiagnosis
+    from app.services.publications import Candidate
+
+    async def persona(**_):
+        return PersonaResult(prompt="q", mentioned=False, sentiment=Sentiment.neutral, vis=0, rank=None, quote="",
+                             parts=[], exchanges=[], opportunity="Critical Gap")
+
+    async def grounding(**_):
+        return Sources(citations=[], publishers=[], communities=[]), []
+
+    async def insights(**_):
+        return CompetitorDiagnosis(rival_wins=[], brand_wins=[], gaps=[]), [], None
+
+    seen = {}
+
+    async def research(**kw):
+        seen.update(kw)
+        return [Candidate(name="Trade Weekly", domain="tradeweekly.example", kind="Trade", language="English",
+                          market="Singapore", why="Read by buyers.", persona_ids=["p1"], formats=["Newsletter"])]
+
+    monkeypatch.setattr(runner, "run_persona", persona)
+    monkeypatch.setattr(runner, "run_grounding", grounding)
+    monkeypatch.setattr(runner, "generate_insights", insights)
+    monkeypatch.setattr(runner.publications, "research", research)
+    jobs = JobStore(ttl_seconds=60)
+    job = jobs.create_job(["p1"])
+    await runner.run_job(job.job_id, _request(), jobs, "k")
+    media = jobs.get(job.job_id).result.actions.media
+    assert [p.domain for p in media.publications] == ["tradeweekly.example"] and media.publications[0].formats == ["Newsletter"]
+    assert seen["brand"] == "B" and seen["market"] is None
+    assert media.publications_note.startswith("No market was chosen")
+
+    async def broken(**_):
+        raise RuntimeError("search down")
+
+    monkeypatch.setattr(runner.publications, "research", broken)
+    job2 = jobs.create_job(["p1"])
+    await runner.run_job(job2.job_id, _request(), jobs, "k")
+    done = jobs.get(job2.job_id)
+    assert done.status.value == "complete"
+    assert done.result.actions.media.publications == [] and "couldn't be researched" in done.result.actions.media.publications_note
